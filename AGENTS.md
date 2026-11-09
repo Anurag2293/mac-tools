@@ -13,8 +13,7 @@ read it before changing a tool.
 - Commit messages start with the tool name: `ferry: show copied text in a corner card`.
 - `fileview/`, `kao-redirect/` and `.archive/` are local-only and gitignored. Build outputs
   (`.build/`, `mac-use/bin/`) are gitignored too.
-- `~/Code/tools` is a symlink to this repo. Keep it: Helium loads kao-redirect as an unpacked
-  extension from `~/Code/tools/kao-redirect`, and a new path would make it a new extension.
+- Helium loads kao-redirect as an unpacked extension from `~/Code/mac-tools/kao-redirect`.
 - `launchctl bootstrap` right after `bootout` fails with error 5, so install commands must retry it.
 
 ## Build and apply changes
