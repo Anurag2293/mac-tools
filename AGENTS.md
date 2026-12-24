@@ -26,9 +26,10 @@ read it before changing a tool.
   - lens: `lens build` (or `lens setup`); a rebuild invalidates its Screen Recording and Input
     Monitoring grants, and `lens setup` resets them so macOS asks again
 - ferry: after editing the hub or peek, run `ferry setup`. After editing the Android app
-  (`ferry/android/`, plain Java, no Gradle), run `ferry app install`. `ferry status` checks
+  (`ferry/android/`, plain Java, no Gradle), run `ferry app update` (`ferry app install` over adb for
+  new permissions). After editing `ferry/relay/`, run `relay/test/test.sh`, then `ferry relay deploy`. `ferry status` checks
   everything. Never delete `~/.config/ferry/release.keystore`: a new key forces an uninstall on the
-  phone. Before changing the clipboard trigger, the app build or Syncthing, read "Gotchas" in
+  phone. Before changing the clipboard trigger or the app build, read "Gotchas" in
   `ferry/README.md`.
 - mac-use: `Sources/mac-use/Standard.swift` is the MCP server's instructions and must say the same
   as `STANDARD.md`. Change both, then run `mac-use/build.sh`.

@@ -10,8 +10,15 @@
     <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
     <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />
     <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" />
+    <uses-permission android:name="android.permission.READ_MEDIA_IMAGES" />
+    <uses-permission android:name="android.permission.WAKE_LOCK" />
+    <!-- lets the app install updates of itself that the Mac sends -->
+    <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
+    <uses-permission android:name="android.permission.UPDATE_PACKAGES_WITHOUT_USER_ACTION" />
     <!-- development permission: granted once with `pm grant` over adb, lets us see clipboard changes -->
     <uses-permission android:name="android.permission.READ_LOGS" />
+    <!-- development permission: lets the app turn its screenshot accessibility service on only while capturing -->
+    <uses-permission android:name="android.permission.WRITE_SECURE_SETTINGS" />
 
     <application
         android:roundIcon="@mipmap/ic_launcher"
@@ -83,6 +90,8 @@
                 <action android:name="com.anurag.ferry.CONFIGURE" />
             </intent-filter>
         </receiver>
+
+        <receiver android:name=".AppUpdate$Result" android:exported="false" />
 
         <receiver android:name=".BootReceiver" android:exported="true">
             <intent-filter>

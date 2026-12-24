@@ -10,7 +10,6 @@ import android.os.Handler;
 import android.os.Looper;
 import android.provider.OpenableColumns;
 import android.widget.Toast;
-import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.util.ArrayList;
@@ -22,8 +21,9 @@ public class ShareActivity extends Activity {
         Intent in = getIntent();
         LinkService svc = LinkService.instance;
         Context app = getApplicationContext();
-        if (svc == null || !LinkService.isConnected()) {
-            Toast.makeText(app, "Not connected to Mac", Toast.LENGTH_SHORT).show();
+        if (svc == null) {
+            LinkService.start(app);
+            Toast.makeText(app, "Ferry was not running. Try again.", Toast.LENGTH_SHORT).show();
             finish();
             return;
         }
@@ -39,25 +39,23 @@ public class ShareActivity extends Activity {
         if (uris.isEmpty()) {
             if (text != null && !text.isEmpty()) {
                 svc.sendClipText(text, true);
-                Toast.makeText(app, "Copied on Mac", Toast.LENGTH_SHORT).show();
+                Toast.makeText(app, LinkService.isConnected() ? "Copied on Mac" : "Will copy when the Mac is back", Toast.LENGTH_SHORT).show();
             }
             finish();
             return;
         }
+        boolean now = LinkService.isConnected();
         // Read the streams before finishing: the URI grant lives as long as this activity.
         Handler h = new Handler(Looper.getMainLooper());
         new Thread(() -> {
             int sent = 0;
             for (Uri u : uris) {
-                byte[] data = readAll(u);
-                if (data == null) continue;
-                svc.sendFile(displayName(u), getContentResolver().getType(u), data);
-                sent++;
+                if (queue(svc, u)) sent++;
             }
             int n = sent;
             h.post(() -> {
                 Toast.makeText(app, n == 0 ? "Could not read the shared file" :
-                        (n == 1 ? "Sent to Mac" : "Sent " + n + " files to Mac"), Toast.LENGTH_SHORT).show();
+                        (now ? "Sending " : "Will send ") + (n == 1 ? "to Mac" : n + " files to Mac") + (now ? "" : " when it is back"), Toast.LENGTH_SHORT).show();
                 finish();
             });
         }, "share").start();
@@ -72,19 +70,11 @@ public class ShareActivity extends Activity {
         return last != null ? last : "shared-file";
     }
 
-    private byte[] readAll(Uri uri) {
+    private boolean queue(LinkService svc, Uri uri) {
         try (InputStream in = getContentResolver().openInputStream(uri)) {
-            if (in == null) return null;
-            ByteArrayOutputStream bo = new ByteArrayOutputStream();
-            byte[] buf = new byte[65536];
-            int n;
-            while ((n = in.read(buf)) > 0) {
-                bo.write(buf, 0, n);
-                if (bo.size() > Frame.MAX_DATA) return null;
-            }
-            return bo.toByteArray();
-        } catch (IOException | SecurityException e) {
-            return null;
+            return in != null && svc.relay.outbox.add(displayName(uri), in);
+        } catch (IOException | RuntimeException e) {
+            return false;
         }
     }
 }

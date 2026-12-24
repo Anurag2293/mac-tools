@@ -1,22 +1,17 @@
 package com.anurag.ferry;
 
+import android.Manifest;
 import android.app.Activity;
-import android.content.ClipData;
-import android.content.ClipboardManager;
-import android.content.Intent;
+import android.content.ComponentName;
+import android.content.pm.PackageManager;
 import android.content.res.ColorStateList;
 import android.graphics.Color;
 import android.graphics.Insets;
 import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
-import android.graphics.drawable.LayerDrawable;
-import android.graphics.drawable.RippleDrawable;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
-import android.os.PowerManager;
-import android.provider.Settings;
-import android.text.TextUtils;
 import android.view.Gravity;
 import android.view.View;
 import android.view.ViewGroup;
@@ -27,29 +22,26 @@ import android.widget.LinearLayout;
 import android.widget.ScrollView;
 import android.widget.Switch;
 import android.widget.TextView;
+import java.util.function.BooleanSupplier;
 
-/** Status and settings screen. Built in code so the build needs no AndroidX or layout XML. */
+/** The features and whether each is on. Text appears only when something needs a tap.
+ *  Built in code so the build needs no AndroidX or layout XML. */
 public class MainActivity extends Activity {
-    // Palette
     static final int BG = 0xFF0E1113;
     static final int CARD = 0xFF171B1F;
     static final int STROKE = 0xFF232A30;
     static final int TEXT = 0xFFEDEFF1;
     static final int MUTED = 0xFF9AA4AD;
-    static final int ACCENT = 0xFF19B394;
+    static final int ACCENT = 0xFFFF7A59;
+    static final int GOOD = 0xFF4CC38A;
     static final int WARN = 0xFFF2A93B;
-    static final int BAD = 0xFFE5534B;
 
     private final Handler h = new Handler(Looper.getMainLooper());
     private float dp;
-
-    private View statusDot;
-    private TextView statusTitle, statusDetail;
-    private Switch autoSwitch;
-    private TextView autoState, clipPreview;
-    private TextView shotState;
-    private View shotButton;
-    private LinearLayout checks;
+    private View dot;
+    private TextView state;
+    private LinearLayout list;
+    private Runnable refreshRows = () -> { };
 
     private final Runnable tick = new Runnable() {
         @Override public void run() { refresh(); h.postDelayed(this, 1000); }
@@ -66,16 +58,19 @@ public class MainActivity extends Activity {
         LinearLayout col = new LinearLayout(this);
         col.setOrientation(LinearLayout.VERTICAL);
         col.setPadding(px(20), px(12), px(20), px(28));
-
         col.addView(header());
-        col.addView(statusCard());
-        col.addView(clipboardCard());
-        col.addView(screenshotCard());
-        col.addView(permissionsCard());
 
-        TextView foot = text("Also anywhere on the phone: the Send to Mac tile in Quick Settings, the button on Ferry's notification, or Share › Send to Mac.", 13, MUTED);
-        foot.setPadding(px(6), px(8), px(6), 0);
-        col.addView(foot);
+        list = new LinearLayout(this);
+        list.setOrientation(LinearLayout.VERTICAL);
+        list.setBackground(box(CARD, 20, STROKE));
+        list.setPadding(px(20), px(6), px(16), px(6));
+        feature("Clipboard", Prefs.CLIPBOARD, () -> ClipWatcher.canReadLogs(this) && LinkService.autoClipReady(),
+                LinkService::onUiVisible);
+        feature("Screenshots", Prefs.SCREENSHOTS, () -> Outbox.canReadScreenshots(this),
+                () -> requestPermissions(new String[]{Manifest.permission.READ_MEDIA_IMAGES}, 1));
+        feature("Files", Prefs.FILES, () -> true, () -> { });
+        feature("Live view", Prefs.LIVE, () -> ShotService.canToggle(this), () -> { });
+        col.addView(list);
 
         ScrollView sv = new ScrollView(this);
         sv.setFillViewport(true);
@@ -88,204 +83,94 @@ public class MainActivity extends Activity {
         setContentView(sv);
     }
 
-    // --- sections ------------------------------------------------------------------------------
-
     private View header() {
         LinearLayout row = new LinearLayout(this);
         row.setGravity(Gravity.CENTER_VERTICAL);
-        row.setPadding(px(4), px(16), 0, px(20));
+        row.setPadding(px(4), px(16), px(4), px(24));
 
         FrameLayout logo = new FrameLayout(this);
-        GradientDrawable bg = new GradientDrawable(GradientDrawable.Orientation.TL_BR,
-                new int[]{0xFF0B4A4C, 0xFF14A37F});
-        bg.setCornerRadius(px(16));
+        GradientDrawable bg = new GradientDrawable(GradientDrawable.Orientation.TL_BR, new int[]{0xFF101216, 0xFF2A2F38});
+        bg.setCornerRadius(px(14));
+        bg.setStroke(px(1), STROKE);
         logo.setBackground(bg);
+        logo.setClipToOutline(true);
         ImageView glyph = new ImageView(this);
         glyph.setImageResource(R.drawable.ic_ferry_fg);
-        glyph.setScaleType(ImageView.ScaleType.FIT_CENTER);
-        logo.addView(glyph, new FrameLayout.LayoutParams(px(76), px(76), Gravity.CENTER));
-        logo.setClipToOutline(true);
-        row.addView(logo, new LinearLayout.LayoutParams(px(56), px(56)));
+        logo.addView(glyph, new FrameLayout.LayoutParams(px(66), px(66), Gravity.CENTER));
+        row.addView(logo, new LinearLayout.LayoutParams(px(48), px(48)));
 
-        LinearLayout titles = new LinearLayout(this);
-        titles.setOrientation(LinearLayout.VERTICAL);
-        titles.setPadding(px(14), 0, 0, 0);
-        TextView name = text("Ferry", 28, TEXT);
-        name.setTypeface(Typeface.create("sans-serif", Typeface.BOLD));
-        titles.addView(name);
-        titles.addView(text("Clipboard, files and screenshots between this phone and your Mac", 13, MUTED));
-        row.addView(titles, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
+        TextView name = text("Ferry", 26, TEXT);
+        name.setTypeface(Typeface.DEFAULT_BOLD);
+        name.setPadding(px(14), 0, 0, 0);
+        row.addView(name, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
+
+        dot = new View(this);
+        row.addView(dot, new LinearLayout.LayoutParams(px(9), px(9)));
+        state = text("", 14, MUTED);
+        state.setPadding(px(8), 0, 0, 0);
+        row.addView(state);
         return row;
     }
 
-    private View statusCard() {
-        LinearLayout card = card();
+    /** One row: name and switch, plus "Tap to allow" while it is on but Android blocks it. */
+    private void feature(String label, String key, BooleanSupplier allowed, Runnable allow) {
+        if (list.getChildCount() > 0) {
+            View line = new View(this);
+            line.setBackgroundColor(STROKE);
+            list.addView(line, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, px(1)));
+        }
         LinearLayout row = new LinearLayout(this);
         row.setGravity(Gravity.CENTER_VERTICAL);
-        statusDot = new View(this);
-        row.addView(statusDot, new LinearLayout.LayoutParams(px(12), px(12)));
-        LinearLayout t = new LinearLayout(this);
-        t.setOrientation(LinearLayout.VERTICAL);
-        t.setPadding(px(14), 0, px(8), 0);
-        statusTitle = text("", 18, TEXT);
-        statusTitle.setTypeface(Typeface.DEFAULT_BOLD);
-        statusDetail = text("", 13, MUTED);
-        t.addView(statusTitle);
-        t.addView(statusDetail);
-        row.addView(t, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
-        row.addView(smallButton("Reconnect", v -> startService(
-                new Intent(this, LinkService.class).setAction(LinkService.ACTION_RECONNECT))));
-        card.addView(row);
-        return card;
-    }
+        row.setMinimumHeight(px(64));
+        row.addView(text(label, 18, TEXT), new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
+        TextView blocked = text("Tap to allow", 14, WARN);
+        blocked.setPadding(px(12), px(12), px(12), px(12));
+        blocked.setOnClickListener(v -> allow.run());
+        row.addView(blocked);
 
-    private View clipboardCard() {
-        LinearLayout card = card();
-        card.addView(sectionTitle("Clipboard"));
-
-        LinearLayout row = new LinearLayout(this);
-        row.setGravity(Gravity.CENTER_VERTICAL);
-        LinearLayout t = new LinearLayout(this);
-        t.setOrientation(LinearLayout.VERTICAL);
-        t.addView(text("Send copies to the Mac automatically", 16, TEXT));
-        autoState = text("", 13, MUTED);
-        t.addView(autoState);
-        row.addView(t, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
-        autoSwitch = new Switch(this);
-        autoSwitch.setChecked(Prefs.autoClip(this));
+        Switch sw = new Switch(this);
+        sw.setContentDescription(label);
+        sw.setChecked(Prefs.on(this, key));
         int[][] states = {{android.R.attr.state_checked}, {}};
-        autoSwitch.setThumbTintList(new ColorStateList(states, new int[]{Color.WHITE, 0xFFB8C0C7}));
-        autoSwitch.setTrackTintList(new ColorStateList(states, new int[]{ACCENT, 0xFF39424A}));
-        autoSwitch.setOnCheckedChangeListener((v, on) -> {
-            Prefs.setAutoClip(this, on);
-            if (on) LinkService.onUiVisible();
+        sw.setThumbTintList(new ColorStateList(states, new int[]{Color.WHITE, 0xFFB8C0C7}));
+        sw.setTrackTintList(new ColorStateList(states, new int[]{ACCENT, 0xFF39424A}));
+        sw.setTrackTintMode(android.graphics.PorterDuff.Mode.SRC_IN);
+        sw.setOnCheckedChangeListener((v, on) -> {
+            Prefs.set(this, key, on);
+            if (key.equals(Prefs.FILES)) showInShareSheet(on);
+            LinkService.featuresChanged();
             refresh();
         });
-        row.addView(autoSwitch);
-        card.addView(row);
+        row.addView(sw);
+        row.setOnClickListener(v -> sw.toggle());
+        list.addView(row);
 
-        View primary = primaryButton("Send clipboard now", v -> startActivity(
-                new Intent(this, ClipReadActivity.class).putExtra("manual", true)));
-        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, px(48));
-        lp.topMargin = px(16);
-        card.addView(primary, lp);
-
-        clipPreview = text("", 13, MUTED);
-        clipPreview.setPadding(0, px(12), 0, 0);
-        clipPreview.setMaxLines(2);
-        clipPreview.setEllipsize(TextUtils.TruncateAt.END);
-        card.addView(clipPreview);
-        return card;
+        Runnable before = refreshRows;
+        refreshRows = () -> {
+            before.run();
+            blocked.setVisibility(sw.isChecked() && !allowed.getAsBoolean() ? View.VISIBLE : View.GONE);
+        };
     }
 
-    private View screenshotCard() {
-        LinearLayout card = card();
-        card.addView(sectionTitle("Live screenshots"));
-        card.addView(text("Your Mac can capture this screen with ferry shot, even when the phone is locked.", 14, MUTED));
-        shotState = text("", 14, TEXT);
-        shotState.setPadding(0, px(10), 0, 0);
-        card.addView(shotState);
-        shotButton = smallButton("Open Accessibility settings", v -> startActivity(
-                new Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)));
-        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        lp.topMargin = px(10);
-        card.addView(shotButton, lp);
-        return card;
+    private void showInShareSheet(boolean on) {
+        getPackageManager().setComponentEnabledSetting(new ComponentName(this, ShareActivity.class),
+                on ? PackageManager.COMPONENT_ENABLED_STATE_DEFAULT : PackageManager.COMPONENT_ENABLED_STATE_DISABLED,
+                PackageManager.DONT_KILL_APP);
     }
-
-    private View permissionsCard() {
-        LinearLayout card = card();
-        card.addView(sectionTitle("Setup"));
-        checks = new LinearLayout(this);
-        checks.setOrientation(LinearLayout.VERTICAL);
-        card.addView(checks);
-        return card;
-    }
-
-    // --- state -------------------------------------------------------------------------------
 
     private void refresh() {
         boolean connected = LinkService.isConnected();
-        String host = Prefs.host(this);
-        dot(statusDot, connected ? ACCENT : (host.isEmpty() ? BAD : WARN));
-        statusTitle.setText(connected ? "Connected to your Mac" : (host.isEmpty() ? "Not set up" : "Connecting…"));
-        statusDetail.setText(connected ? host + " · over Tailscale"
-                : host.isEmpty() ? "Run ferry app install on the Mac" : LinkService.currentStatus());
-
-        boolean logs = ClipWatcher.canReadLogs(this);
-        boolean ready = LinkService.autoClipReady();
-        if (!autoSwitch.isChecked()) setState(autoState, "Off. Use the button, the tile or the notification.", MUTED);
-        else if (!logs) setState(autoState, "Needs setup: run ferry app install on the Mac", WARN);
-        else if (!ready) setState(autoState, "Waiting for approval. Tap Allow if Android asks; confirms on your next copy.", WARN);
-        else setState(autoState, "On", ACCENT);
-
-        clipPreview.setText("On this phone: " + clipText());
-
-        boolean shots = ShotService.instance != null;
-        setState(shotState, shots ? "✓  Ready" : "Off: turn on Ferry screenshots in Accessibility", shots ? ACCENT : WARN);
-        shotButton.setVisibility(shots ? View.GONE : View.VISIBLE);
-
-        PowerManager pm = getSystemService(PowerManager.class);
-        checks.removeAllViews();
-        check("Log access for automatic clipboard", logs && ready, logs ? (ready ? null : "approve when asked") : "ferry app install");
-        check("Display over other apps", Settings.canDrawOverlays(this), "ferry app install");
-        check("Accessibility service", shots, "Accessibility settings");
-        check("Unrestricted battery", pm.isIgnoringBatteryOptimizations(getPackageName()), "ferry app install");
+        dot.setBackground(box(connected ? GOOD : MUTED, 5, 0));
+        state.setText(connected ? "Connected" : "Mac offline");
+        refreshRows.run();
     }
 
-    private String clipText() {
-        if (!hasWindowFocus()) return "…";
-        LinkService.noteOwnRead();
-        ClipData c = getSystemService(ClipboardManager.class).getPrimaryClip();
-        if (c == null || c.getItemCount() == 0) return "(empty)";
-        ClipData.Item it = c.getItemAt(0);
-        if (it.getUri() != null && it.getText() == null) {
-            String type = getContentResolver().getType(it.getUri());
-            return type != null && type.startsWith("image/") ? "an image" : "a file";
-        }
-        CharSequence t = it.coerceToText(this);
-        return t == null || t.length() == 0 ? "(empty)" : t.toString().replace('\n', ' ');
-    }
-
-    private void check(String label, boolean ok, String fix) {
-        LinearLayout row = new LinearLayout(this);
-        row.setGravity(Gravity.CENTER_VERTICAL);
-        row.setPadding(0, px(6), 0, px(6));
-        TextView mark = text(ok ? "✓" : "!", 15, ok ? ACCENT : WARN);
-        mark.setTypeface(Typeface.DEFAULT_BOLD);
-        mark.setGravity(Gravity.CENTER);
-        row.addView(mark, new LinearLayout.LayoutParams(px(22), ViewGroup.LayoutParams.WRAP_CONTENT));
-        TextView l = text(label, 14, TEXT);
-        l.setPadding(px(8), 0, 0, 0);
-        row.addView(l, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
-        if (!ok && fix != null) row.addView(text(fix, 12, MUTED));
-        checks.addView(row);
-    }
-
-    // --- widgets -----------------------------------------------------------------------------
-
-    private LinearLayout card() {
-        LinearLayout c = new LinearLayout(this);
-        c.setOrientation(LinearLayout.VERTICAL);
-        c.setPadding(px(18), px(16), px(18), px(16));
-        GradientDrawable bg = new GradientDrawable();
-        bg.setColor(CARD);
-        bg.setCornerRadius(px(20));
-        bg.setStroke(px(1), STROKE);
-        c.setBackground(bg);
-        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT);
-        lp.bottomMargin = px(12);
-        c.setLayoutParams(lp);
-        return c;
-    }
-
-    private TextView sectionTitle(String s) {
-        TextView t = text(s.toUpperCase(), 12, MUTED);
-        t.setLetterSpacing(0.08f);
-        t.setTypeface(Typeface.DEFAULT_BOLD);
-        t.setPadding(0, 0, 0, px(10));
-        return t;
+    private GradientDrawable box(int color, int radius, int stroke) {
+        GradientDrawable d = new GradientDrawable();
+        d.setColor(color);
+        d.setCornerRadius(px(radius));
+        if (stroke != 0) d.setStroke(px(1), stroke);
+        return d;
     }
 
     private TextView text(String s, int sp, int color) {
@@ -293,56 +178,14 @@ public class MainActivity extends Activity {
         t.setText(s);
         t.setTextSize(sp);
         t.setTextColor(color);
-        t.setLineSpacing(0, 1.1f);
         return t;
     }
 
-    private View primaryButton(String label, View.OnClickListener l) {
-        TextView b = text(label, 16, 0xFF06231D);
-        b.setTypeface(Typeface.DEFAULT_BOLD);
-        b.setGravity(Gravity.CENTER);
-        GradientDrawable shape = new GradientDrawable();
-        shape.setColor(ACCENT);
-        shape.setCornerRadius(px(14));
-        b.setBackground(new RippleDrawable(ColorStateList.valueOf(0x33FFFFFF), shape, null));
-        b.setOnClickListener(l);
-        return b;
-    }
-
-    private View smallButton(String label, View.OnClickListener l) {
-        TextView b = text(label, 14, ACCENT);
-        b.setTypeface(Typeface.DEFAULT_BOLD);
-        b.setPadding(px(14), px(8), px(14), px(8));
-        GradientDrawable shape = new GradientDrawable();
-        shape.setColor(Color.TRANSPARENT);
-        shape.setCornerRadius(px(12));
-        shape.setStroke(px(1), 0xFF2C4A44);
-        GradientDrawable mask = new GradientDrawable();
-        mask.setColor(Color.WHITE);
-        mask.setCornerRadius(px(12));
-        b.setBackground(new RippleDrawable(ColorStateList.valueOf(0x2219B394), shape, mask));
-        b.setOnClickListener(l);
-        return b;
-    }
-
-    private void dot(View v, int color) {
-        GradientDrawable d = new GradientDrawable();
-        d.setShape(GradientDrawable.OVAL);
-        d.setColor(color);
-        GradientDrawable halo = new GradientDrawable();
-        halo.setShape(GradientDrawable.OVAL);
-        halo.setColor(color & 0x40FFFFFF);
-        LayerDrawable ld = new LayerDrawable(new android.graphics.drawable.Drawable[]{halo, d});
-        ld.setLayerInset(1, px(2), px(2), px(2), px(2));
-        v.setBackground(ld);
-    }
-
-    private void setState(TextView t, String s, int color) {
-        t.setText(s);
-        t.setTextColor(color);
-    }
-
     private int px(float v) { return Math.round(v * dp); }
+
+    @Override public void onRequestPermissionsResult(int code, String[] perms, int[] results) {
+        LinkService.featuresChanged();
+    }
 
     @Override protected void onResume() {
         super.onResume();
