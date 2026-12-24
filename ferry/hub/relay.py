@@ -51,6 +51,10 @@ def unpack(buf):
     return hdr, (data or None)
 
 
+class Refused(Exception):
+    """The phone will not take this file; str() says why."""
+
+
 class Session:
     """Crypto for one pairing of the two ends. Raises on anything that does not authenticate."""
 
@@ -314,8 +318,8 @@ class RelayLink:
                 else:
                     self.send({"t": "ping"})
 
-    def send_file(self, path, kind, fid, timeout=60):
-        """Sends a file to the phone; True once the phone has all of it."""
+    def send_file(self, path, kind, fid, timeout=60, **extra):
+        """Sends a file to the phone; True once the phone has all of it. Raises Refused."""
         path = Path(path)
         size = path.stat().st_size
         cond = threading.Condition()
@@ -323,7 +327,7 @@ class RelayLink:
         session = self.session
         try:
             with cond:
-                if not self.send({"t": "offer", "id": fid, "kind": kind, "name": path.name, "length": size,
+                if not self.send({**extra, "t": "offer", "id": fid, "kind": kind, "name": path.name, "length": size,
                                   "mtime": int(path.stat().st_mtime * 1000)}):
                     return False
                 sent = None
@@ -336,8 +340,10 @@ class RelayLink:
 
                 with open(path, "rb") as f:
                     while cond.wait_for(can_go_on, timeout) and self.session is session:
-                        if entry[1]["t"] in ("done", "refuse"):
-                            return entry[1]["t"] == "done"
+                        if entry[1]["t"] == "refuse":
+                            raise Refused(entry[1].get("err") or "the phone refused the file")
+                        if entry[1]["t"] == "done":
+                            return True
                         if sent is None:
                             sent = entry[1]["off"]
                             f.seek(sent)

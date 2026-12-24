@@ -7,6 +7,9 @@
 #
 #   ferry setup             install / restart the Mac background services (hub + corner previews)
 #   ferry uninstall         stop and remove them
+#   ferry install APK       install any app on the phone (no adb)
+#   ferry apps              apps that update from their GitHub releases, and their versions
+#   ferry apps add OWNER/REPO | remove APP | update
 #   ferry app update        build the Android app and send it to the phone (no adb)
 #   ferry app install       first install, or new permissions: the same over adb
 #   ferry app build         only build .build/ferry.apk
@@ -62,7 +65,7 @@ hub_ctl() {
 import socket, sys
 sock, cmd = sys.argv[1], sys.argv[2]
 c = socket.socket(socket.AF_UNIX)
-c.settimeout(20)
+c.settimeout(1200 if cmd.split()[0] in ("install", "apps", "apps-add", "apps-update") else 20)
 try:
     c.connect(sock)
 except OSError:
@@ -71,13 +74,16 @@ except OSError:
 c.sendall(cmd.encode() + b"\n")
 f = c.makefile("rb")
 line = f.readline().decode().strip()
+while line.startswith("info "):
+    print(line[5:], flush=True)
+    line = f.readline().decode().strip()
 if not line.startswith("ok"):
     print(line.removeprefix("err "), file=sys.stderr)
     sys.exit(1)
 if cmd == "shot":
     open(sys.argv[3], "wb").write(f.read(int(line.split()[1])))
-else:
-    print(line.removeprefix("ok ").strip())
+elif line.removeprefix("ok").strip():
+    print(line.removeprefix("ok").strip())
 PY
 }
 
@@ -371,10 +377,22 @@ case "${1:-}" in
     f="${2:-$(synced_files 1)}"
     [[ -f "$f" ]] || die "no file to preview"
     "$PEEK_BIN" --show "$f" ;;
+  install)
+    [[ -f "${2:-}" ]] || die "usage: ferry install APP.apk"
+    hub_ctl "install $(cd "$(dirname "$2")" && pwd)/$(basename "$2")" ;;
+  apps)
+    case "${2:-}" in
+      "") hub_ctl apps ;;
+      add|remove)
+        [[ -n "${3:-}" ]] || die "usage: ferry apps [add OWNER/REPO | remove APP | update]"
+        hub_ctl "apps-$2 $3" ;;
+      update) hub_ctl apps-update ;;
+      *) die "usage: ferry apps [add OWNER/REPO | remove APP | update]" ;;
+    esac ;;
   relay)
     [[ "${2:-}" == deploy ]] || die "usage: ferry relay deploy"
     relay_deploy ;;
   adb) shift; cmd_adb "$@" ;;
-  ""|-h|--help|help) sed -n '2,21p' "$0" | sed 's/^# \{0,1\}//' ;;
+  ""|-h|--help|help) sed -n '2,24p' "$0" | sed 's/^# \{0,1\}//' ;;
   *) die "unknown command: $1 (try ferry help)" ;;
 esac

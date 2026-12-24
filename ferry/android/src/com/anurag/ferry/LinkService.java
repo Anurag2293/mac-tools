@@ -195,6 +195,9 @@ public class LinkService extends Service implements RelayLink.Events {
                     else send(Frame.obj("t", "shot", "id", id, "ok", false, "err", err), null);
                 });
                 break;
+            case "apps":
+                send(Frame.obj("t", "apps", "id", id, "apps", Installer.describe(this, f.h.optJSONArray("pkgs"))), null);
+                break;
             case "adb":
                 AdbPort.open(this, (port, err) -> send(Frame.obj("t", "adb", "id", id, "port", port,
                         "err", err == null ? "" : err), null));

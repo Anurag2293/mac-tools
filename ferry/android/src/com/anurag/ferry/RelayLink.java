@@ -33,7 +33,7 @@ final class RelayLink {
     private volatile RelaySession session;
     private volatile long lastRead;
     final Outbox outbox;
-    private final AppUpdate update;
+    private final Installer installer;
 
     RelayLink(Context c, Events events) {
         this.c = c;
@@ -41,7 +41,7 @@ final class RelayLink {
         wakeLock = c.getSystemService(PowerManager.class).newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "ferry:relay");
         wakeLock.setReferenceCounted(false);
         outbox = new Outbox(c, this);
-        update = new AppUpdate(c, this);
+        installer = new Installer(c, this);
     }
 
     void start() {
@@ -144,7 +144,7 @@ final class RelayLink {
                 RelaySession s = new RelaySession(Prefs.token(c), "phone");
                 session = s;
                 w.send(s.hello(Frame.obj("v", 1, "n", s.mine, "model", Build.MODEL,
-                        "app", AppUpdate.version(c)).toString()));
+                        "app", Installer.version(c)).toString()));
             } else if ("down".equals(m)) {
                 drop();
             }
@@ -168,7 +168,7 @@ final class RelayLink {
             case "ping": send(Frame.obj("t", "pong"), null); break;
             case "pong": break;
             case "want": case "got": case "done": case "refuse": outbox.onReply(f.h); break;
-            case "offer": case "part": update.handle(f); break;
+            case "offer": case "part": installer.handle(f); break;
             default: events.onRelayFrame(f);
         }
     }

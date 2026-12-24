@@ -112,6 +112,13 @@ class RelayTest(unittest.TestCase):
         self.assertEqual(len(p.files), 1)
         self.assertEqual(hashlib.sha256(p.files[0][2].read_bytes()).digest(), hashlib.sha256(src.read_bytes()).digest())
 
+    def test_refusal_says_why(self):
+        m, p = self.pair()
+        p.link.inbox.handle = lambda h, d: p.link.send({"t": "refuse", "id": h["id"], "err": "off"})
+        (m.dir / "x").write_bytes(b"x")
+        with self.assertRaisesRegex(relay.Refused, "off"):
+            m.link.send_file(m.dir / "x", "app", "x", timeout=5, package="a.b")
+
     def test_empty_file(self):
         m, p = self.pair()
         (m.dir / "empty").write_bytes(b"")

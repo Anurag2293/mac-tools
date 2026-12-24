@@ -5,7 +5,7 @@ import android.content.SharedPreferences;
 
 final class Prefs {
     // Features, each with its own switch
-    static final String CLIPBOARD = "auto_clip", SCREENSHOTS = "screenshots", FILES = "files", LIVE = "live";
+    static final String CLIPBOARD = "auto_clip", SCREENSHOTS = "screenshots", FILES = "files", LIVE = "live", APPS = "apps";
 
     static SharedPreferences get(Context c) {
         return c.getSharedPreferences("link", Context.MODE_PRIVATE);

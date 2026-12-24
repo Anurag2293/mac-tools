@@ -3,15 +3,18 @@ package com.anurag.ferry;
 import android.Manifest;
 import android.app.Activity;
 import android.content.ComponentName;
+import android.content.Intent;
 import android.content.pm.PackageManager;
 import android.content.res.ColorStateList;
 import android.graphics.Color;
 import android.graphics.Insets;
 import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
+import android.net.Uri;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
+import android.provider.Settings;
 import android.view.Gravity;
 import android.view.View;
 import android.view.ViewGroup;
@@ -70,6 +73,8 @@ public class MainActivity extends Activity {
                 () -> requestPermissions(new String[]{Manifest.permission.READ_MEDIA_IMAGES}, 1));
         feature("Files", Prefs.FILES, () -> true, () -> { });
         feature("Live view", Prefs.LIVE, () -> ShotService.canToggle(this), () -> { });
+        feature("Apps", Prefs.APPS, () -> getPackageManager().canRequestPackageInstalls(),
+                () -> startActivity(new Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES, Uri.parse("package:" + getPackageName()))));
         col.addView(list);
 
         ScrollView sv = new ScrollView(this);

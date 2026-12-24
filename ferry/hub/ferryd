@@ -256,7 +256,7 @@ class Link:
     def __init__(self, state):
         self.state = state
         self.pending = {}              # request id -> [Event, result, err]
-        self.relay = None
+        self.relay = self.apps = None
 
     @property
     def connected(self):
@@ -285,12 +285,15 @@ class Link:
         try:
             from relay import RelayLink
             import certifi, cryptography, websockets  # noqa: F401
+            from apps import Apps
         except ImportError as e:
             log(f"relay: off, {e} (run ferry setup)")
             return
         self.relay = RelayLink(RELAY_URL_FILE.read_text().strip(), link_token(), INCOMING,
                                self._dispatch, commit_file, have_file, self.update_app, log)
+        self.apps = Apps(self, LINK_DIR / "apps", log)
         self.relay.start()
+        self.apps.start()
 
     def update_app(self, info=None):
         """Sends the APK from `ferry app update` if it is newer than the phone's. Returns what happened."""
@@ -306,7 +309,11 @@ class Link:
         # On a reconnect, only finish what never arrived: an update declined on the phone stays declined.
         if info is not None and APP_UPDATE_SENT.exists() and APP_UPDATE_SENT.read_text() == str(version):
             return "already sent"
-        ok = self.relay.send_file(APP_UPDATE, "apk", f"apk-{version}")
+        from relay import Refused
+        try:
+            ok = self.relay.send_file(APP_UPDATE, "apk", f"apk-{version}")
+        except Refused as e:
+            return f"not sent: {e}"
         if ok:
             APP_UPDATE_SENT.write_text(str(version))
         log(f"relay: app update {version} {'sent' if ok else 'interrupted; will retry'}")
@@ -342,6 +349,13 @@ class Link:
             if entry:
                 entry[1], entry[2] = hdr.get("port"), hdr.get("err")
                 entry[0].set()
+        elif t == "apps":
+            entry = self.pending.get(hdr.get("id"))
+            if entry:
+                entry[1] = hdr.get("apps", {})
+                entry[0].set()
+        elif t == "install":
+            self.apps.on_state(hdr)
         elif t == "log":
             log(f"phone: {str(hdr.get('msg', ''))[:300]}")
         else:
@@ -351,18 +365,34 @@ class Link:
         return self.relay is not None and self.relay.send(hdr, data)
 
     def screenshot(self, timeout=15):
-        return self._ask("shot", timeout)
+        return self.ask("shot", timeout)
 
     def adb_port(self, timeout=15):
         """Has the app turn Wireless debugging on; returns (its port, error)."""
-        return self._ask("adb", timeout)
+        return self.ask("adb", timeout)
 
-    def _ask(self, what, timeout):
+    def send_app(self, path, fid, info):
+        from apps import Failed
+        from relay import Refused
+        try:
+            for _ in range(5):      # a dropped connection continues where it stopped
+                if self.relay.send_file(path, "app", fid, package=info["package"], label=info["label"],
+                                        version=info["version"]):
+                    return
+                for _ in range(60):
+                    if self.connected:
+                        break
+                    time.sleep(0.5)
+        except Refused as e:
+            raise Failed(str(e))
+        raise Failed("the connection to the phone kept dropping")
+
+    def ask(self, what, timeout, **args):
         sid = uuid.uuid4().hex[:12]
         entry = [threading.Event(), None, None]
         self.pending[sid] = entry
         try:
-            if not self.send({"t": what, "id": sid}):
+            if not self.send({**args, "t": what, "id": sid}):
                 return None, "phone app not connected"
             if not entry[0].wait(timeout):
                 return None, "timed out waiting for the phone"
@@ -371,8 +401,33 @@ class Link:
             self.pending.pop(sid, None)
 
 
+def apps_command(link, cmd, arg, c):
+    from apps import Failed
+
+    def say(text):
+        c.sendall(("info " + text.replace("\n", " ") + "\n").encode())
+
+    try:
+        if link.apps is None:
+            raise Failed("the relay is not set up (ferry relay deploy)")
+        if cmd == "install":
+            msg = link.apps.install(arg, say)[1]
+        elif cmd == "apps":
+            msg = link.apps.list(say)
+        elif cmd == "apps-add":
+            msg = link.apps.add(arg, say)
+        elif cmd == "apps-remove":
+            msg = link.apps.remove(arg)
+        else:
+            msg = link.apps.check(force=True, say=say) or ""
+        c.sendall(f"ok {msg}\n".encode())
+    except Failed as e:
+        c.sendall(f"err {e}\n".encode())
+
+
 def serve_control(link):
-    """Local unix socket for the ferry command: shot, status, relay, sync, update or adb."""
+    """Local unix socket for the ferry command: one command per connection, answered with "info"
+    lines and then a line that starts with ok or err."""
     LINK_DIR.mkdir(parents=True, exist_ok=True)
     try:
         CTL_SOCK.unlink()
@@ -387,7 +442,7 @@ def serve_control(link):
         with c:
             c.settimeout(5)
             try:
-                cmd = c.recv(64).decode(errors="replace").strip()
+                cmd, _, arg = c.makefile("rb").readline(4096).decode(errors="replace").strip().partition(" ")
                 c.settimeout(None)
                 if cmd == "shot":
                     png, err = link.screenshot()
@@ -406,6 +461,8 @@ def serve_control(link):
                     c.sendall((f"ok {port}\n" if port else f"err {err}\n").encode())
                 elif cmd == "update":
                     c.sendall(f"ok {link.update_app()}\n".encode())
+                elif cmd in ("install", "apps", "apps-add", "apps-remove", "apps-update"):
+                    apps_command(link, cmd, arg, c)
                 else:
                     c.sendall(b"err unknown command\n")
             except OSError:
