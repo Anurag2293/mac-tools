@@ -290,10 +290,13 @@ class Link:
             log(f"relay: off, {e} (run ferry setup)")
             return
         self.relay = RelayLink(RELAY_URL_FILE.read_text().strip(), link_token(), INCOMING,
-                               self._dispatch, commit_file, have_file, self.update_app, log)
-        self.apps = Apps(self, LINK_DIR / "apps", log)
+                               self._dispatch, commit_file, have_file, self.on_ready, log)
+        self.apps = Apps(self, LINK_DIR / "apps", LINK_DIR / "github_token", log)
         self.relay.start()
-        self.apps.start()
+
+    def on_ready(self, info):
+        self.apps.push()
+        self.update_app(info)
 
     def update_app(self, info=None):
         """Sends the APK from `ferry app update` if it is newer than the phone's. Returns what happened."""
@@ -353,6 +356,11 @@ class Link:
             entry = self.pending.get(hdr.get("id"))
             if entry:
                 entry[1] = hdr.get("apps", {})
+                entry[0].set()
+        elif t == "updates":
+            entry = self.pending.get(hdr.get("id"))
+            if entry:
+                entry[1] = hdr
                 entry[0].set()
         elif t == "install":
             self.apps.on_state(hdr)
@@ -416,10 +424,13 @@ def apps_command(link, cmd, arg, c):
             msg = link.apps.list(say)
         elif cmd == "apps-add":
             msg = link.apps.add(arg, say)
+        elif cmd == "apps-push":
+            link.apps.push()
+            msg = "saved; the phone gets it now, or when it next connects"
         elif cmd == "apps-remove":
             msg = link.apps.remove(arg)
         else:
-            msg = link.apps.check(force=True, say=say) or ""
+            msg = link.apps.update(say)
         c.sendall(f"ok {msg}\n".encode())
     except Failed as e:
         c.sendall(f"err {e}\n".encode())
@@ -461,7 +472,7 @@ def serve_control(link):
                     c.sendall((f"ok {port}\n" if port else f"err {err}\n").encode())
                 elif cmd == "update":
                     c.sendall(f"ok {link.update_app()}\n".encode())
-                elif cmd in ("install", "apps", "apps-add", "apps-remove", "apps-update"):
+                elif cmd in ("install", "apps", "apps-add", "apps-remove", "apps-update", "apps-push"):
                     apps_command(link, cmd, arg, c)
                 else:
                     c.sendall(b"err unknown command\n")

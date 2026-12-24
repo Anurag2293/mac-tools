@@ -19,7 +19,7 @@ READ_LOGS and WRITE_SECURE_SETTINGS over adb).
 | Phone → Mac, manual | "Send to Mac" Quick Settings tile, a button on the app's notification, and Share › Send to Mac (files go to `~/Downloads` with a corner thumbnail). |
 | Live screenshot | `ferry shot` captures the phone screen in about a second, even while it is locked. |
 | Phone screenshots | Each new one is sent to `~/Pictures/PhoneScreenshots` as it is taken and slides in as a bottom-right thumbnail, like macOS screenshots. `ferry last [N]` returns the newest. |
-| Apps | `ferry install app.apk` installs any APK on the phone. `ferry apps add OWNER/REPO` keeps an app up to date from its GitHub releases. |
+| Apps | `ferry install app.apk` installs any APK on the phone. `ferry apps add OWNER/REPO` keeps an app up to date from its GitHub releases, also while the Mac is off. |
 | Ferry's own updates | `ferry app update` builds the app and sends it to the phone, which installs it itself. |
 
 If the other side is away, screenshots and files wait on the phone and continue where they stopped;
@@ -46,11 +46,13 @@ android/         the Ferry app (com.anurag.ferry), plain Java, built without Gra
   `hub/requirements.txt`. It serves a control socket (`~/.config/ferry/ctl.sock`) for the CLI.
 - **Features.** The app's home page is one switch each for Clipboard, Screenshots, Files (the entry in
   the share sheet), Live view (`ferry shot`) and Apps (`ferry install`, `ferry apps`). Screenshots taken while the switch is off are never sent.
-- **Apps.** `hub/apps.py` looks at the GitHub releases (through `gh`, so private repos work) every
-  30 minutes while the phone is connected, and sends an APK that is newer than the phone's copy.
-  The list is `~/.config/ferry/apps/apps.json`. `Installer.java` hands the APK to Android's
-  PackageInstaller. An APK signed with another key or older than the installed one is refused
-  before it is sent.
+- **Apps.** The phone looks at the GitHub releases itself about every 15 minutes (`Updates.java`),
+  so whatever publishes a release (CircleCI, GitHub Actions, Claude in the cloud) reaches it
+  without the Mac. The Mac only keeps the list (`~/.config/ferry/apps/apps.json`) and the GitHub token
+  for private repos (`~/.config/ferry/github_token`: fine-grained, Contents read-only; replace it with
+  `ferry apps token`), and sends both over the encrypted link. `ferry install` sends an APK from the
+  Mac (`hub/apps.py`). `Installer.java` hands APKs to Android's PackageInstaller; one signed
+  with another key or older than the installed app is refused.
 - **App.** A foreground service keeps the connection up. Android 10+ blocks background clipboard
   reads, so the app watches logcat for the system's "Denying clipboard access" line, then a 1×1
   activity takes focus for a moment and reads the clipboard. Live screenshots use an
@@ -92,14 +94,15 @@ again after every reboot or app update; the app's notification says so when it i
 ferry shot          # live screenshot; prints the PNG path and copies the image
 ferry last 3        # the 3 newest phone screenshots
 ferry install x.apk # install or update any app on the phone
-ferry apps          # apps kept up to date from GitHub: add OWNER/REPO, remove APP, update (check now)
+ferry apps          # apps kept up to date from GitHub: add OWNER/REPO, remove APP, update (check now), token
 ferry status        # services, relay, phone, screenshots
 ferry logs app      # follow the app's logcat (needs adb)
 ```
 
 After editing the hub or peek, run `ferry setup`; the app, `ferry app update` (or `ferry app install`
 over adb if it needs a new permission); the relay, `ferry relay deploy`. `relay/test/test.sh` tests
-the relay and both ends locally, and `python3 hub/test/test_apps.py` when `ferry apps` sends an update.
+the relay and both ends locally, and `~/.config/ferry/venv/bin/python hub/test/test_apps.py` the Mac's side of `ferry install` and
+`ferry apps`.
 
 ## Gotchas
 
@@ -108,7 +111,7 @@ the relay and both ends locally, and `python3 hub/test/test_apps.py` when `ferry
   `ferry app update`. An update restarts the app, so log access has to be approved again (open Ferry).
 - **Other apps' updates:** the first one through Ferry needs a tap on the phone, because Android only
   lets the app that installed something update it silently. A declined version is not offered again;
-  `ferry apps update` sends it once more. An app uninstalled on the phone stays uninstalled until
+  `ferry apps update` offers it once more. An app uninstalled on the phone stays uninstalled until
   then too. Don't let Obtainium manage the same app.
 - **Wireless debugging** turns itself off whenever Wi-Fi drops; `ferry adb connect` asks the app to
   turn it back on.

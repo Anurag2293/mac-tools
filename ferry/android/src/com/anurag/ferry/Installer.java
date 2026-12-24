@@ -22,8 +22,8 @@ import org.json.JSONArray;
 import org.json.JSONException;
 import org.json.JSONObject;
 
-/** Installs APKs the Mac sends: other apps (`ferry install`, `ferry apps`, while the Apps switch is
- *  on) and this app itself (`ferry app update`). Android checks signatures and asks when it must. */
+/** Installs APKs: what the Mac sends (`ferry install`, while the Apps switch is on, and this app itself
+ *  with `ferry app update`) and what Updates found. Android checks signatures and asks when it must. */
 final class Installer {
     private static final long MAX_APK = 1L << 30;
     private final Context c;
@@ -55,15 +55,24 @@ final class Installer {
             String p = packages.optString(i);
             try {
                 PackageInfo info = pm.getPackageInfo(p, PackageManager.GET_SIGNING_CERTIFICATES);
-                byte[] cert = info.signingInfo.getApkContentsSigners()[0].toByteArray();
                 out.put(p, Frame.obj("version", info.getLongVersionCode(), "name", String.valueOf(info.versionName),
-                        "cert", RelaySession.hex(MessageDigest.getInstance("SHA-256").digest(cert))));
+                        "cert", cert(info)));
             } catch (PackageManager.NameNotFoundException ignored) {   // not installed
-            } catch (JSONException | java.security.NoSuchAlgorithmException e) {
+            } catch (JSONException e) {
                 Log.w(LinkService.TAG, "describe " + p + ": " + e);
             }
         }
         return out;
+    }
+
+    /** SHA-256 of the certificate an app is signed with. */
+    static String cert(PackageInfo info) {
+        if (info.signingInfo == null) return "none";
+        try {
+            return RelaySession.hex(MessageDigest.getInstance("SHA-256").digest(info.signingInfo.getApkContentsSigners()[0].toByteArray()));
+        } catch (java.security.NoSuchAlgorithmException e) {
+            throw new IllegalStateException(e);
+        }
     }
 
     void handle(Frame f) throws IOException {
@@ -103,8 +112,11 @@ final class Installer {
         offer = null;
         link.send(Frame.obj("t", "done", "id", what.optString("id")), null);
         new Thread(() -> {
-            if (ok) install(what, apk);
-            else report(what.optString("id"), what.optString("label"), "failed", "no space on the phone");
+            boolean self = "apk".equals(what.optString("kind"));
+            String id = what.optString("id"), label = self ? "Ferry" : what.optString("label");
+            link.stayAwake(60000);
+            if (ok) install(c, self ? c.getPackageName() : what.optString("package"), id, label, apk);
+            else report(id, label, "failed", "no space on the phone");
         }, "install").start();
     }
 
@@ -114,14 +126,12 @@ final class Installer {
         if (s != null) s.send(Frame.obj("t", "install", "id", id, "label", label, "state", state, "msg", msg), null);
     }
 
-    private void install(JSONObject what, File apk) {
-        link.stayAwake(60000);
-        boolean self = "apk".equals(what.optString("kind"));
-        String id = what.optString("id"), label = self ? "Ferry" : what.optString("label");
+    /** Result says how it went. Deletes the APK. */
+    static void install(Context c, String pkg, String id, String label, File apk) {
         try {
             PackageInstaller pi = c.getPackageManager().getPackageInstaller();
             PackageInstaller.SessionParams p = new PackageInstaller.SessionParams(PackageInstaller.SessionParams.MODE_FULL_INSTALL);
-            p.setAppPackageName(self ? c.getPackageName() : what.optString("package"));
+            p.setAppPackageName(pkg);
             p.setSize(apk.length());
             if (Build.VERSION.SDK_INT >= 31) p.setRequireUserAction(PackageInstaller.SessionParams.USER_ACTION_NOT_REQUIRED);
             int sid = pi.createSession(p);

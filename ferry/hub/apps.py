@@ -1,17 +1,22 @@
-"""Installing apps on the phone through the relay: `ferry install` and automatic updates from GitHub
-releases (`ferry apps`). The Ferry app does the installing; see Installer.java."""
+"""Installing apps on the phone through the relay (`ferry install`), and the list of apps the phone
+keeps up to date from their GitHub releases (`ferry apps`; see Updates.java)."""
 
 import json
 import os
 import re
+import ssl
 import subprocess
+import tempfile
 import threading
 import time
+import urllib.error
+import urllib.request
 from pathlib import Path
+
+import certifi
 
 SDK = Path(os.environ.get("ANDROID_HOME", "/opt/homebrew/share/android-commandlinetools")) / "build-tools/36.1.0"
 JDK = os.environ.get("FERRY_JDK", "/opt/homebrew/opt/openjdk@21/libexec/openjdk.jdk/Contents/Home")
-CHECK_EVERY = 30 * 60
 TAP_TIMEOUT = 120
 
 
@@ -19,20 +24,15 @@ class Failed(Exception):
     """Something to tell the user as it is."""
 
 
-class Declined(Failed):
-    """The phone got the app and did not install it (say, the user cancelled)."""
-
-
-def call(*args, timeout=60, stdout=subprocess.PIPE):
+def call(*args, timeout=60):
     try:
-        r = subprocess.run([str(a) for a in args], stdout=stdout, stderr=subprocess.PIPE, timeout=timeout,
-                           env={**os.environ, "JAVA_HOME": JDK, "GH_PROMPT_DISABLED": "1",
-                                "PATH": "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin"})
+        r = subprocess.run([str(a) for a in args], capture_output=True, timeout=timeout,
+                           env={**os.environ, "JAVA_HOME": JDK})
     except (OSError, subprocess.TimeoutExpired) as e:
         raise Failed(f"{Path(str(args[0])).name}: {e}")
     if r.returncode:
         raise Failed((r.stderr.decode(errors="replace").strip().splitlines() or [f"{args[0]} failed"])[-1])
-    return r.stdout.decode(errors="replace") if stdout is subprocess.PIPE else None
+    return r.stdout.decode(errors="replace")
 
 
 def apk_info(path):
@@ -49,17 +49,13 @@ def apk_info(path):
 
 
 class Apps:
-    """`link` is the hub's Link: ask(), send_app(), connected."""
+    """`link` is the hub's Link: ask(), send(), send_app()."""
 
-    def __init__(self, link, folder, log):
-        self.link, self.folder, self.log = link, Path(folder), log
+    def __init__(self, link, folder, token_file, log):
+        self.link, self.folder, self.token_file, self.log = link, Path(folder), Path(token_file), log
         self.file = self.folder / "apps.json"
-        self.lock = threading.RLock()        # one install or check at a time
-        self.wake = threading.Event()
+        self.lock = threading.RLock()        # one install or change of the list at a time
         self.results = {}                    # transfer id -> [Condition, latest state from the phone]
-
-    def start(self):
-        threading.Thread(target=self._loop, daemon=True).start()
 
     # --- installing ---
 
@@ -102,7 +98,7 @@ class Apps:
                         if state == "ok":
                             return "ok", f"installed {info['label']} {info['name']}"
                         if state == "failed":
-                            raise Declined(entry[1].get("msg") or "the phone could not install it")
+                            raise Failed(entry[1].get("msg") or "the phone could not install it")
                         if state == "tap" and not told:
                             told = True
                             say("confirm it on the phone: tap Ferry's notification")
@@ -111,7 +107,7 @@ class Apps:
             finally:
                 self.results.pop(fid, None)
 
-    # --- updates from GitHub ---
+    # --- updates from GitHub: this Mac keeps the list, the phone does the rest (Updates.java) ---
 
     def _load(self):
         try:
@@ -125,9 +121,34 @@ class Apps:
         tmp.write_text(json.dumps(apps, indent=2) + "\n")
         tmp.replace(self.file)
 
+    def _list(self):
+        token = self.token_file.read_text().strip() if self.token_file.exists() else ""
+        return {"apps": self._load(), "token": token}
+
+    def push(self):
+        """On every connection, so the phone has the list even if it changed while it was away."""
+        if self.file.exists():
+            self.link.send({"t": "updates", "id": "push", "list": self._list()})
+
+    def _get(self, url, accept, limit):
+        req = urllib.request.Request(url, headers={"Accept": accept, "User-Agent": "ferry"})
+        token = self._list()["token"]
+        if token:
+            req.add_unredirected_header("Authorization", f"Bearer {token}")
+        try:
+            with urllib.request.urlopen(req, timeout=60, context=ssl.create_default_context(cafile=certifi.where())) as r:
+                return r.read(limit)
+        except urllib.error.HTTPError as e:
+            raise Failed({401: "GitHub does not accept the token (ferry apps token)",
+                          404: "no such repo, or the GitHub token cannot read it (ferry apps token)"}
+                         .get(e.code, f"GitHub answered {e.code}"))
+        except OSError as e:
+            raise Failed(f"GitHub: {e}")
+
     def _latest(self, repo):
         """The APK in the newest full release that has one."""
-        for r in json.loads(call("gh", "api", f"repos/{repo}/releases?per_page=20")):
+        for r in json.loads(self._get(f"https://api.github.com/repos/{repo}/releases?per_page=20",
+                                      "application/vnd.github+json", 32 << 20)):
             apks = [a for a in r["assets"] if a["name"].endswith(".apk")]
             if apks and not r["draft"] and not r["prerelease"]:
                 for want in ("arm64", "universal", ""):
@@ -136,37 +157,22 @@ class Apps:
                             return a
         raise Failed(f"{repo} has no release with an APK")
 
-    def _download(self, repo, asset):
-        self.folder.mkdir(parents=True, exist_ok=True)
-        path = self.folder / f"{repo.replace('/', '-')}-{asset['id']}.apk"
-        if path.exists() and path.stat().st_size == asset["size"]:
-            return path                      # from a check that could not send it
-        self._clean(repo)
-        with open(path, "wb") as f:
-            call("gh", "api", "-H", "Accept: application/octet-stream", f"repos/{repo}/releases/assets/{asset['id']}",
-                 timeout=600, stdout=f)
-        if path.stat().st_size != asset["size"]:
-            raise Failed(f"{asset['name']} did not download completely")
-        return path
-
-    def _clean(self, repo):
-        for f in self.folder.glob(f"{repo.replace('/', '-')}-*.apk"):
-            f.unlink()
-
     def add(self, repo, say=lambda s: None):
         repo = re.sub(r"^(https://github\.com/|git@github\.com:)|(\.git)?/?$", "", repo)
         if not re.fullmatch(r"[\w.-]+/[\w.-]+", repo):
             raise Failed("usage: ferry apps add OWNER/REPO")
+        asset = self._latest(repo)
+        say(f"reading {asset['name']}")
+        with tempfile.NamedTemporaryFile(suffix=".apk") as f:
+            f.write(self._get(f"https://api.github.com/repos/{repo}/releases/assets/{asset['id']}",
+                              "application/octet-stream", 1 << 30))
+            f.flush()
+            info = apk_info(f.name)
         with self.lock:
-            asset = self._latest(repo)
-            say(f"reading {asset['name']}")
-            path = self._download(repo, asset)
-            info = apk_info(path)
             apps = self._load()
-            apps[info["package"]] = {"repo": repo, "label": info["label"], "asset": asset["id"],
-                                     "version": info["version"], "name": info["name"]}
+            apps[info["package"]] = {"repo": repo, "label": info["label"]}
             self._save(apps)
-        self.wake.set()
+        self.push()
         return f"{info['label']} ({info['package']}) now updates from {repo}"
 
     def remove(self, what):
@@ -176,81 +182,36 @@ class Apps:
             if not keys:
                 raise Failed(f"no app called {what} (see ferry apps)")
             for k in keys:
-                self._clean(apps.pop(k)["repo"])
+                del apps[k]
             self._save(apps)
+        self.push()
         return f"{what} no longer updates through Ferry; it stays on the phone"
 
     def list(self, say):
         apps = self._load()
         if not apps:
             return "no apps yet: ferry apps add OWNER/REPO"
-        try:
-            phone = self.installed(apps)
-        except Failed as e:
-            phone = None
-            say(f"phone: {e}")
+        reply, err = self.link.ask("updates", 15)
+        if err:
+            say(f"phone: {err}")
         for p, a in apps.items():
-            now = (phone or {}).get(p)
-            if phone is None:
-                state = f"latest {a['name']}"
-            elif not now:
-                state = f"not installed, latest {a['name']}"
-            elif now["version"] >= a["version"]:
-                state = f"{now['name']}, up to date"
+            s = (reply or {}).get("apps", {}).get(p, {})
+            if err:
+                state = "?"
+            elif "installed" not in s:
+                state = "not installed"
+            elif s.get("version", 0) > s["installed"]:
+                state = f"{s['installedName']} -> {s['name']}"
             else:
-                state = f"{now['name']} -> {a['name']}"
-            say(f"{a['label']:<16} {state}{' (' + a['note'] + ')' if a.get('note') else ''}  [{a['repo']}]")
+                state = s["installedName"] + (", up to date" if s.get("version") else "")
+            say(f"{a['label']:<16} {state}{' (' + s['note'] + ')' if s.get('note') else ''}  [{a['repo']}]")
         return ""
 
-    def check(self, force=False, say=lambda s: None):
-        """Sends every app whose latest release is newer than the phone's copy. A version the phone
-        already got (say, declined there) is only sent again with `force`."""
-        with self.lock:
-            apps = self._load()
-            for p, a in apps.items():
-                try:
-                    asset, path = self._latest(a["repo"]), None
-                    if asset["id"] != a.get("asset"):
-                        path = self._download(a["repo"], asset)
-                        info = apk_info(path)
-                        if info["package"] != p:
-                            raise Failed(f"{asset['name']} is {info['package']}, not {p}")
-                        a.update(asset=asset["id"], version=info["version"], name=info["name"])
-                        self._save(apps)
-                    now = self.installed([p]).get(p)
-                    if now and now["version"] >= a["version"]:
-                        a.pop("note", None)
-                        self._clean(a["repo"])
-                        say(f"{a['label']}: up to date ({now['name']})")
-                    elif not now and not force:
-                        pass                 # not on the phone (any more): only install it when asked
-                    elif a.get("sent") == a["version"] and not force:
-                        pass
-                    else:
-                        state, msg = self.install(path or self._download(a["repo"], asset), say)
-                        a["sent"] = a["version"]
-                        a["note"] = "waiting for you on the phone" if state == "tap" else ""
-                        self._clean(a["repo"])
-                        say(msg)
-                except Failed as e:
-                    if isinstance(e, Declined):
-                        a["sent"] = a["version"]
-                        self._clean(a["repo"])
-                    if a.get("note") != str(e):
-                        self.log(f"apps: {a['label']}: {e}")
-                    a["note"] = str(e)
-                    say(f"{a['label']}: {e}")
-                self._save(apps)
-
-    def _loop(self):
-        last = 0.0
-        while True:
-            self.wake.wait(60)
-            woken = self.wake.is_set()
-            self.wake.clear()
-            if self.link.connected and (woken or time.time() - last > CHECK_EVERY):
-                last = time.time()
-                try:
-                    self.check()
-                except Exception as e:
-                    self.log(f"apps: check failed: {type(e).__name__}: {e}")
+    def update(self, say):
+        """Has the phone look now, and install even what was declined there before."""
+        reply, err = self.link.ask("updates", 600, list=self._list(), check=True)
+        if err:
+            raise Failed(err)
+        for line in reply["said"]:
+            say(line)
+        return "if the phone asks, tap Ferry's notification" if any(": installing" in s for s in reply["said"]) else ""

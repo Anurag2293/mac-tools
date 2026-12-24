@@ -12,7 +12,7 @@
     <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" />
     <uses-permission android:name="android.permission.READ_MEDIA_IMAGES" />
     <uses-permission android:name="android.permission.WAKE_LOCK" />
-    <!-- lets the app install what the Mac sends (ferry install, ferry apps, ferry app update) -->
+    <!-- lets the app install what the Mac sends (ferry install, ferry app update) and app updates (ferry apps) -->
     <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
     <uses-permission android:name="android.permission.UPDATE_PACKAGES_WITHOUT_USER_ACTION" />
     <!-- development permission: granted once with `pm grant` over adb, lets us see clipboard changes -->

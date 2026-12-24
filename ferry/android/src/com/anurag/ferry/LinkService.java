@@ -47,6 +47,7 @@ public class LinkService extends Service implements RelayLink.Events {
     private ClipboardManager clipboard;
     private ClipWatcher watcher;
     RelayLink relay;
+    private Updates updates;
     private Frame waitingClip;       // latest copy the Mac has not received yet (sendQueue only)
     private volatile long lastCopyAt;
     private final BroadcastReceiver screenOn = new BroadcastReceiver() {
@@ -97,6 +98,7 @@ public class LinkService extends Service implements RelayLink.Events {
         if (s == null) return;
         s.relay.outbox.poke();
         s.updateNotification();
+        s.updates.checkSoon();
         onUiVisible();
     }
 
@@ -107,6 +109,7 @@ public class LinkService extends Service implements RelayLink.Events {
     @Override public void onCreate() {
         super.onCreate();
         relay = new RelayLink(this, this);
+        updates = new Updates(this);
         watcher = new ClipWatcher(this);
         instance = this;
         NotificationManager nm = getSystemService(NotificationManager.class);
@@ -128,12 +131,13 @@ public class LinkService extends Service implements RelayLink.Events {
             relay.reconnect();
         } else if (intent != null && ACTION_CHECK.equals(intent.getAction())) {
             relay.check();
+            updates.checkSoon();
             scheduleCheck();
         }
         return START_STICKY;
     }
 
-    /** While the phone sleeps nothing else notices a connection that died; this does. */
+    /** While the phone sleeps nothing else notices a connection that died; this does. Also looks for app updates. */
     private void scheduleCheck() {
         getSystemService(AlarmManager.class).setAndAllowWhileIdle(AlarmManager.ELAPSED_REALTIME_WAKEUP,
                 SystemClock.elapsedRealtime() + CHECK_EVERY,
@@ -197,6 +201,9 @@ public class LinkService extends Service implements RelayLink.Events {
                 break;
             case "apps":
                 send(Frame.obj("t", "apps", "id", id, "apps", Installer.describe(this, f.h.optJSONArray("pkgs"))), null);
+                break;
+            case "updates":
+                updates.handle(f.h, this);
                 break;
             case "adb":
                 AdbPort.open(this, (port, err) -> send(Frame.obj("t", "adb", "id", id, "port", port,

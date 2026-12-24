@@ -9,7 +9,7 @@
 #   ferry uninstall         stop and remove them
 #   ferry install APK       install any app on the phone (no adb)
 #   ferry apps              apps that update from their GitHub releases, and their versions
-#   ferry apps add OWNER/REPO | remove APP | update
+#   ferry apps add OWNER/REPO | remove APP | update | token
 #   ferry app update        build the Android app and send it to the phone (no adb)
 #   ferry app install       first install, or new permissions: the same over adb
 #   ferry app build         only build .build/ferry.apk
@@ -384,10 +384,15 @@ case "${1:-}" in
     case "${2:-}" in
       "") hub_ctl apps ;;
       add|remove)
-        [[ -n "${3:-}" ]] || die "usage: ferry apps [add OWNER/REPO | remove APP | update]"
+        [[ -n "${3:-}" ]] || die "usage: ferry apps [add OWNER/REPO | remove APP | update | token]"
         hub_ctl "apps-$2 $3" ;;
       update) hub_ctl apps-update ;;
-      *) die "usage: ferry apps [add OWNER/REPO | remove APP | update]" ;;
+      token)      # read-only GitHub token for the releases of private repos
+        read -rsp "GitHub token (fine-grained, Contents: read-only): " t; echo
+        [[ -n "$t" ]] || die "no token"
+        (umask 077; printf '%s\n' "$t" > "$CONF/github_token")
+        hub_ctl apps-push ;;
+      *) die "usage: ferry apps [add OWNER/REPO | remove APP | update | token]" ;;
     esac ;;
   relay)
     [[ "${2:-}" == deploy ]] || die "usage: ferry relay deploy"
