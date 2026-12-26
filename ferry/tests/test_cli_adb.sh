@@ -30,11 +30,31 @@ test_adb_connect_without_phone_fails_with_hint() {
   assert_contains "$ERR" "ferry adb pair HOST:PORT CODE" "hint"
 }
 
-test_adb_connect_asks_hub_when_nothing_listed() {
-  printf '10.1.1.1:5555\n' > "$S/hub_serial"
+test_adb_connect_has_the_app_turn_wireless_debugging_on() {
+  start_ctl_hub real-ok || return
+  echo 41234 > "$S/adb_port"
+  echo 100.1.1.1 > "$HOMEDIR/.config/ferry/phone_host"
+  echo "connected to 100.1.1.1:41234" > "$S/adb_out_connect"
   ferry adb connect
   assert_rc 0 "connect"
-  assert_contains "$OUT" "connected: 10.1.1.1:5555" "serial from the hub"
+  assert_contains "$OUT" "connected: 100.1.1.1:41234" "the port the app announced"
+}
+
+test_adb_connect_gives_up_after_four_tries() {
+  start_ctl_hub real-ok || return
+  echo 41234 > "$S/adb_port"
+  echo 100.1.1.1 > "$HOMEDIR/.config/ferry/phone_host"
+  echo "failed to connect" > "$S/adb_out_connect"
+  ferry adb connect
+  assert_rc 1 "connect"
+  assert_contains "$ERR" "phone not reachable over adb" "message"
+  assert_eq "4" "$(count_calls '^adb connect')" "tries"
+}
+
+test_adb_connect_ignores_emulators_and_unusable_devices() {
+  printf 'List of devices attached\nemulator-5554\tdevice\nAAA\toffline\nBBB\tunauthorized\nCCC\tdevice\n' > "$S/adb_devices"
+  ferry adb connect
+  assert_contains "$OUT" "connected: CCC" "first usable phone"
 }
 
 # --- pair ----------------------------------------------------------------------------------------

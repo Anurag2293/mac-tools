@@ -42,7 +42,8 @@ public class ClipReadActivity extends Activity {
 
     private String read() {
         LinkService svc = LinkService.instance;
-        if (svc == null || !LinkService.isConnected()) return "Not connected to Mac";
+        if (svc == null) return "Ferry is not running";
+        String sent = LinkService.isConnected() ? "Sent to Mac" : "Will send when the Mac is back";
         ClipboardManager cm = getSystemService(ClipboardManager.class);
         LinkService.noteOwnRead();
         ClipData clip = cm.getPrimaryClip();
@@ -56,7 +57,7 @@ public class ClipReadActivity extends Activity {
                 byte[] data = readAll(uri);
                 if (data != null) {
                     svc.sendClipImage(mime, data);
-                    return "Image sent to Mac";
+                    return sent;
                 }
             }
         }
@@ -66,7 +67,7 @@ public class ClipReadActivity extends Activity {
         // then pastes it as usual but doesn't show it on screen.
         android.os.PersistableBundle ex = clip.getDescription().getExtras();
         boolean sensitive = ex != null && ex.getBoolean("android.content.extra.IS_SENSITIVE", false);
-        return svc.sendClipText(text.toString(), false, sensitive) ? "Sent to Mac" : "Already on the Mac";
+        return svc.sendClipText(text.toString(), false, sensitive) ? sent : "Already on the Mac";
     }
 
     private byte[] readAll(Uri uri) {

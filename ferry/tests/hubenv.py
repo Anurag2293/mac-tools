@@ -8,9 +8,9 @@ What it guarantees:
   * HOME points into a throwaway directory before ferryd is imported, so its module-level paths
     (~/.config/ferry, ~/Downloads, ~/Library/...) never name the real ones.
   * Each test case gets fresh paths patched over those constants, and ferryd.ENV gets a PATH that
-    holds only the fake adb/pbcopy/launchctl/... from tests/fakebin.
+    holds only the fake pbcopy/launchctl/... from tests/fakebin.
   * subprocess.run/Popen refuse any executable outside that fake directory (and the Python
-    interpreter); socket connect/bind refuse the real control socket and the real hub port.
+    interpreter); socket connect/bind refuse the real control socket.
 """
 import atexit
 import importlib.machinery
@@ -29,7 +29,6 @@ from unittest import mock
 TESTS_DIR = Path(__file__).resolve().parent
 HUB_PATH = TESTS_DIR.parent / "hub" / "ferryd"
 REAL_HOME = Path(pwd.getpwuid(os.getuid()).pw_dir)
-REAL_HUB_PORT = 47821
 REAL_CTL_SOCK = str(REAL_HOME / ".config/ferry/ctl.sock")
 
 ROOT = Path(tempfile.mkdtemp(prefix="ferry-hub-test.", dir="/tmp")).resolve()
@@ -40,9 +39,9 @@ os.environ["PATH"] = f"{ROOT / 'bin'}:/usr/bin:/bin"
 
 FAKE_BIN = ROOT / "bin"
 FAKE_BIN.mkdir()
-for _f in ("adb", "osascript", "launchctl", "sleep"):
+for _f in ("osascript", "launchctl", "sleep"):
     shutil.copy(TESTS_DIR / "fakebin" / _f, FAKE_BIN / _f)
-for _f in ("pbcopy", "pbpaste", "sips", "scrcpy", "tailscale"):
+for _f in ("pbcopy", "pbpaste", "sips"):
     shutil.copy(TESTS_DIR / "fakebin_hub" / _f, FAKE_BIN / _f)
 for _p in FAKE_BIN.iterdir():
     _p.chmod(0o755)
@@ -51,8 +50,6 @@ for _p in FAKE_BIN.iterdir():
 def _check_address(addr):
     if isinstance(addr, str) and (REAL_CTL_SOCK in addr or ".config/ferry/ctl.sock" in addr and str(ROOT) not in addr):
         raise AssertionError(f"SAFETY: refusing to touch the real control socket {addr}")
-    if isinstance(addr, tuple) and len(addr) >= 2 and addr[1] == REAL_HUB_PORT:
-        raise AssertionError(f"SAFETY: refusing to use the real hub port {addr}")
 
 
 def _guard_socket(name):
@@ -132,16 +129,18 @@ class HubTestCase(unittest.TestCase):
             "LINK_DIR": self.link_dir,
             "TOKEN_FILE": self.link_dir / "token",
             "CTL_SOCK": self.link_dir / "ctl.sock",
-            "LAST_ADDR_FILE": self.link_dir / "adb_addr",
-            "TAILNET_HOST_FILE": self.link_dir / "phone_host",
+            "RELAY_URL_FILE": self.link_dir / "relay_url",
+            "INCOMING": self.link_dir / "incoming",
+            "APP_UPDATE": self.link_dir / "outbox/ferry.apk",
+            "APP_UPDATE_VERSION": self.link_dir / "outbox/version",
+            "APP_UPDATE_SENT": self.link_dir / "outbox/sent",
+            "SCREENSHOTS": self.root / "PhoneScreenshots",
             "DOWNLOADS": self.downloads,
             "PLIST": self.root / "LaunchAgents" / "com.anurag.ferry.plist",
             "LOG": self.root / "ferry.log",
             "PHONEPEEK_BIN": self.root / "ferry-peek",
-            "TAILSCALE": str(FAKE_BIN / "tailscale"),
             "ENV": env,
-            "LOG_STREAM": mock.MagicMock(),
-            "last_scan": 0.0,
+            "log": self.log_lines.append,
             "change_count": None,
             "_text_card": None,
         }
@@ -152,7 +151,7 @@ class HubTestCase(unittest.TestCase):
             p = mock.patch.object(ferryd, name, value)
             p.start()
             self.addCleanup(p.stop)
-        for name in ("PLIST", "LOG", "PHONEPEEK_BIN", "TOKEN_FILE", "CTL_SOCK"):
+        for name in ("PLIST", "LOG", "PHONEPEEK_BIN", "TOKEN_FILE", "CTL_SOCK", "SCREENSHOTS", "INCOMING"):
             self.assertTrue(str(getattr(ferryd, name)).startswith(str(ROOT)), name)
         self.assertTrue(ferryd.ENV["PATH"].startswith(f"{FAKE_BIN}:"))
         self.addCleanup(shutil.rmtree, self.root, ignore_errors=True)
@@ -176,8 +175,8 @@ class HubTestCase(unittest.TestCase):
         return self.calls.read_text()
 
     def log_text(self):
-        """Everything ferryd.log() printed (LOG_STREAM is a mock)."""
-        return "".join(str(c.args[0]) for c in ferryd.LOG_STREAM.write.call_args_list)
+        """Everything passed to ferryd.log()."""
+        return "\n".join(self.log_lines)
 
     def track(self, proc):
         self._children.append(proc)

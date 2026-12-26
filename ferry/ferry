@@ -3,20 +3,25 @@
 #
 #   ferry shot              live screenshot of the phone (works locked, on Wi-Fi or mobile data)
 #   ferry last [N]          the N newest screenshots taken on the phone (default 1)
-#   ferry status            Mac services, phone app, Syncthing and adb at a glance
+#   ferry status            Mac services, relay and phone at a glance
 #
 #   ferry setup             install / restart the Mac background services (hub + corner previews)
 #   ferry uninstall         stop and remove them
-#   ferry app install       build the Android app and install it on the phone (needs adb once)
+#   ferry install APK       install any app on the phone (no adb)
+#   ferry apps              apps that update from their GitHub releases, and their versions
+#   ferry apps add OWNER/REPO | remove APP | update | token
+#   ferry app update        build the Android app and send it to the phone (no adb)
+#   ferry app install       first install, or new permissions: the same over adb
 #   ferry app build         only build .build/ferry.apk
 #   ferry logs [hub|peek|app]   follow a log (default hub)
 #   ferry peek [FILE]       show the corner thumbnail for FILE (default: newest phone screenshot)
+#   ferry relay deploy      deploy the relay Worker to Cloudflare and point the hub at it
 #   ferry adb connect|pair [HOST:PORT] CODE|tcpip|status
 #
 # Shots and `last` print absolute paths, one per line, and copy the newest image to the Mac
 # clipboard (which the hub also puts on the phone clipboard). Live shots are saved in
-# ~/Pictures/Ferry; `last` reads ~/Pictures/PhoneScreenshots, kept in sync by Syncthing.
-# Everything goes over Tailscale; adb is only a fallback and is needed to install the app.
+# ~/Pictures/Ferry; `last` reads ~/Pictures/PhoneScreenshots, which the app fills.
+# Everything goes through the relay, on any network; adb is only needed for the first install.
 
 set -euo pipefail
 
@@ -30,22 +35,19 @@ CONF="$HOME/.config/ferry"
 CTL_SOCK="$CONF/ctl.sock"
 SHOTS_DIR="${FERRY_SHOTS_DIR:-$HOME/Pictures/Ferry}"
 SYNC_DIR="${FERRY_SYNC_DIR:-$HOME/Pictures/PhoneScreenshots}"
-SYNC_FOLDER_ID="pixel-screenshots"
-SYNCTHING_URL="${FERRY_SYNCTHING_URL:-https://127.0.0.1:8384}"
-SYNCTHING_CONFIG="$HOME/Library/Application Support/Syncthing/config.xml"
-PHONE_SHOT_DIRS=(/sdcard/Pictures/Screenshots /sdcard/DCIM/Screenshots)
 PEEK_LABEL="com.anurag.ferry-peek"
 PEEK_PLIST="$HOME/Library/LaunchAgents/$PEEK_LABEL.plist"
 PEEK_LOG="$HOME/Library/Logs/ferry-peek.log"
 HUB_LOG="$HOME/Library/Logs/ferry.log"
 PKG="com.anurag.ferry"
 OLD_PKG="com.anurag.phonelink"
-PORT=47821
 SDK="${ANDROID_HOME:-/opt/homebrew/share/android-commandlinetools}"
 BT="$SDK/build-tools/36.1.0"
 PLATFORM_JAR="$SDK/platforms/android-36.1/android.jar"
 JDK="${FERRY_JDK:-/opt/homebrew/opt/openjdk@21/libexec/openjdk.jdk/Contents/Home}"
 KEYSTORE="$CONF/release.keystore"
+VENV="$CONF/venv"
+RELAY_URL_FILE="$CONF/relay_url"
 
 die() { echo "ferry: $*" >&2; exit 1; }
 
@@ -65,7 +67,7 @@ hub_ctl() {
 import socket, sys
 sock, cmd = sys.argv[1], sys.argv[2]
 c = socket.socket(socket.AF_UNIX)
-c.settimeout(20)
+c.settimeout(1200 if cmd.split()[0] in ("install", "apps", "apps-add", "apps-update") else 20)
 try:
     c.connect(sock)
 except OSError:
@@ -74,6 +76,9 @@ except OSError:
 c.sendall(cmd.encode() + b"\n")
 f = c.makefile("rb")
 line = f.readline().decode().strip()
+while line.startswith("info "):
+    print(line[5:], flush=True)
+    line = f.readline().decode().strip()
 if not line.startswith("ok"):
     print(line.removeprefix("err "), file=sys.stderr)
     sys.exit(1)
@@ -84,16 +89,25 @@ if cmd == "shot":
         print("hub closed the connection mid-screenshot", file=sys.stderr)
         sys.exit(1)
     open(sys.argv[3], "wb").write(data)
-else:
-    print(line.removeprefix("ok ").strip())
+elif line.removeprefix("ok").strip():
+    print(line.removeprefix("ok").strip())
 PY
 }
 
 adb_serial() {
   command -v adb >/dev/null || die "adb not found (brew install --cask android-platform-tools)"
   local s
-  s="$(adb devices | awk 'NR>1 && $2=="device" {print $1; exit}')"
-  [[ -n "$s" ]] || s="$("$HUB" adb-connect 2>/dev/null || true)"
+  s="$(adb devices | awk 'NR>1 && $2=="device" && $1 !~ /^emulator-/ {print $1; exit}')"
+  if [[ -z "$s" ]]; then
+    local port try   # the app turns Wireless debugging on and says where it listens
+    for try in 1 2 3 4; do
+      port="$(hub_ctl adb 2>&1)" || { echo "ferry: $port" >&2; break; }
+      s="$(cat "$CONF/phone_host"):$port"
+      adb connect "$s" 2>/dev/null | grep -q "connected to" && [[ "$(adb -s "$s" get-state 2>/dev/null)" == device ]] && break
+      adb disconnect "$s" >/dev/null 2>&1 || true
+      s=""; sleep 2  # right after a restart the phone can still announce the old port
+    done
+  fi
   [[ -n "$s" ]] || die "phone not reachable over adb. Turn on Developer options > Wireless debugging (first time: ferry adb pair HOST:PORT CODE)."
   echo "$s"
 }
@@ -109,33 +123,7 @@ cmd_shot() {
     return
   fi
   rm -f "$out"
-  echo "ferry: app capture failed ($err); trying adb" >&2
-  local s; s="$(adb_serial)"
-  adb -s "$s" exec-out screencap -p > "$out"
-  [[ -s "$out" ]] || { rm -f "$out"; die "screencap returned no data"; }
-  copy_to_clipboard "$out"
-  echo "$out"
-}
-
-# Is the Syncthing screenshot folder fully synced? synced | syncing | offline | unknown
-sync_state() {
-  local key
-  key="$(sed -n 's:.*<apikey>\(.*\)</apikey>.*:\1:p' "$SYNCTHING_CONFIG" 2>/dev/null | head -n 1)"
-  [[ -n "$key" ]] || { echo unknown; return; }
-  python3 -I - "$key" "$SYNC_FOLDER_ID" "$SYNCTHING_URL" <<'PY' 2>/dev/null || echo unknown
-import json, ssl, sys, urllib.request
-key, fid, base = sys.argv[1], sys.argv[2], sys.argv[3]
-ctx = ssl._create_unverified_context()
-def get(path):
-    req = urllib.request.Request(base + path, headers={"X-API-Key": key})
-    return json.load(urllib.request.urlopen(req, context=ctx, timeout=3))
-peers = {d["deviceID"] for d in get(f"/rest/config/folders/{fid}")["devices"]}
-conns = get("/rest/system/connections")["connections"]
-if not any(conns.get(p, {}).get("connected") for p in peers):
-    print("offline"); sys.exit()
-st = get(f"/rest/db/status?folder={fid}")
-print("synced" if st["state"] == "idle" and st["needFiles"] == 0 else "syncing")
-PY
+  die "$err"
 }
 
 synced_files() {
@@ -144,38 +132,22 @@ synced_files() {
 }
 
 cmd_last() {
-  local n="${1:-1}" state="" i files newest="" s dir="" d f out
+  local n="${1:-1}" state="" i files
   [[ "$n" =~ ^[0-9]+$ && "$n" -ge 1 ]] || die "N must be a positive number"
-  if [[ -n "$(synced_files 1)" ]]; then
-    state="$(sync_state)"
-    for ((i = 0; i < 20; i++)); do
-      [[ "$state" == syncing ]] || break
-      sleep 0.5; state="$(sync_state)"
-    done
-    case "$state" in
-      syncing) echo "ferry: still syncing; the newest screenshot may not be here yet" >&2 ;;
-      offline) echo "ferry: phone not connected to Syncthing; showing what was synced before" >&2 ;;
-      unknown) echo "ferry: Syncthing not reachable (brew services start syncthing); folder may be stale" >&2 ;;
-    esac
-    files="$(synced_files "$n")"
-    echo "$files"
-    copy_to_clipboard "$(head -n 1 <<< "$files")"
-    return
-  fi
-  s="$(adb_serial)"
-  for d in "${PHONE_SHOT_DIRS[@]}"; do
-    [[ -n "$(adb -s "$s" shell "ls $d 2>/dev/null | head -n 1" | tr -d '\r')" ]] && { dir="$d"; break; }
+  state="$(hub_ctl sync 2>&1)" || true
+  for ((i = 0; i < 20; i++)); do
+    [[ "$state" == syncing ]] || break
+    sleep 0.5; state="$(hub_ctl sync 2>&1)" || true
   done
-  [[ -n "$dir" ]] || die "no screenshots found on the phone"
-  mkdir -p "$SHOTS_DIR"
-  while IFS= read -r f; do
-    [[ -z "$f" ]] && continue
-    out="$SHOTS_DIR/$f"
-    [[ -s "$out" ]] || adb -s "$s" pull "$dir/$f" "$out" >/dev/null
-    [[ -z "$newest" ]] && newest="$out"
-    echo "$out"
-  done < <(adb -s "$s" shell "ls -t $dir | head -n $n" | tr -d '\r')
-  [[ -n "$newest" ]] && copy_to_clipboard "$newest"
+  case "$state" in
+    synced) ;;
+    syncing) echo "ferry: still syncing; the newest screenshot may not be here yet" >&2 ;;
+    *) echo "ferry: phone not connected; showing what arrived before" >&2 ;;
+  esac
+  files="$(synced_files "$n")"
+  [[ -n "$files" ]] || die "no phone screenshots in $SYNC_DIR yet"
+  echo "$files"
+  copy_to_clipboard "$(head -n 1 <<< "$files")"
 }
 
 # --- Mac services ----------------------------------------------------------------------------
@@ -198,7 +170,12 @@ launchd_load() {  # plist label
 
 cmd_setup() {
   mkdir -p "$CONF" "$(dirname "$PEEK_PLIST")"
-  "$HUB" install >/dev/null
+  if ! cmp -s "$HERE/hub/requirements.txt" "$VENV/requirements.txt"; then
+    python3 -m venv --clear "$VENV"
+    "$VENV/bin/pip" install -q --disable-pip-version-check -r "$HERE/hub/requirements.txt"
+    cp "$HERE/hub/requirements.txt" "$VENV/requirements.txt"
+  fi
+  "$VENV/bin/python" "$HUB" install >/dev/null
   echo "hub: com.anurag.ferry (log $HUB_LOG)"
   peek_build
   cat > "$PEEK_PLIST" <<EOF
@@ -235,12 +212,12 @@ agent_state() {
 cmd_status() {
   echo "hub:             $(agent_state com.anurag.ferry)"
   echo "phone app:       $(hub_ctl status 2>&1)"
+  echo "relay:           $(hub_ctl relay 2>&1)"
   echo "corner previews: $(agent_state "$PEEK_LABEL")"
-  local st; st="$(sync_state)"
-  echo "screenshot sync: $st (Syncthing -> $SYNC_DIR)"
+  echo "screenshot sync: $(hub_ctl sync 2>&1) (-> $SYNC_DIR)"
   if command -v adb >/dev/null; then
-    local s; s="$(adb devices | awk 'NR>1 && $2=="device" {print $1; exit}')"
-    echo "adb:             ${s:-not connected (only needed for ferry app install)}"
+    local s; s="$(adb devices | awk 'NR>1 && $2=="device" && $1 !~ /^emulator-/ {print $1; exit}')"
+    echo "adb:             ${s:-not connected (not needed)}"
   fi
 }
 
@@ -274,6 +251,15 @@ app_build() {
   echo "$BUILD/ferry.apk"
 }
 
+# Sends the new build through the relay; the app installs it itself.
+app_update() {
+  app_build >/dev/null
+  mkdir -p "$CONF/outbox"
+  cp "$BUILD/ferry.apk" "$CONF/outbox/ferry.apk"
+  "$BT/aapt2" dump badging "$BUILD/ferry.apk" | sed -n "s/.*versionCode='\([0-9]*\)'.*/\1/p" > "$CONF/outbox/version"
+  echo "update $(cat "$CONF/outbox/version"): $(hub_ctl update)"
+}
+
 app_install() {
   app_build >/dev/null
   local s; s="$(adb_serial)"
@@ -287,31 +273,49 @@ app_install() {
 
   "${a[@]}" shell pm grant $PKG android.permission.READ_LOGS
   "${a[@]}" shell pm grant $PKG android.permission.POST_NOTIFICATIONS
+  "${a[@]}" shell pm grant $PKG android.permission.READ_MEDIA_IMAGES
+  "${a[@]}" shell appops set $PKG REQUEST_INSTALL_PACKAGES allow
   "${a[@]}" shell appops set $PKG SYSTEM_ALERT_WINDOW allow
   "${a[@]}" shell appops set $PKG ACCESS_RESTRICTED_SETTINGS allow 2>/dev/null || true
   "${a[@]}" shell dumpsys deviceidle whitelist +$PKG >/dev/null
   local uid; uid="$("${a[@]}" shell dumpsys package $PKG | grep -m1 -o 'appId=[0-9]*' | cut -d= -f2)"
   [[ -n "$uid" ]] && "${a[@]}" shell cmd netpolicy add restrict-background-whitelist "$uid" || true
 
-  # Accessibility service for live screenshots: drop the old app's entry, add ours.
+  # Live screenshots: the app enables its accessibility service only while capturing (banking
+  # apps refuse to open while one is on), so grant the toggle and drop any always-on entry.
+  "${a[@]}" shell pm grant $PKG android.permission.WRITE_SECURE_SETTINGS
   local svc="$PKG/$PKG.ShotService" cur
   cur="$("${a[@]}" shell settings get secure enabled_accessibility_services | tr -d '\r')"
   [[ "$cur" == "null" ]] && cur=""
-  cur="$(tr ':' '\n' <<< "$cur" | grep -v -e "^$OLD_PKG/" -e "^$svc\$" -e '^$' | paste -sd: - || true)"
-  cur="${cur:+$cur:}$svc"
-  "${a[@]}" shell settings put secure enabled_accessibility_services "$cur"
-  "${a[@]}" shell settings put secure accessibility_enabled 1
+  cur="$(tr ':' '\n' <<< "$cur" | grep -v -e "^$OLD_PKG/" -e "^$svc\$" -e "^$PKG/\.ShotService\$" -e '^$' | paste -sd: - || true)"
+  "${a[@]}" shell settings put secure enabled_accessibility_services "'$cur'"
   "${a[@]}" shell cmd statusbar add-tile $PKG/.ClipTile >/dev/null 2>&1 || true
 
-  local host token
-  host="$(ifconfig | awk '$1 == "inet" && $2 ~ /^100\.(6[4-9]|[7-9][0-9]|1[01][0-9]|12[0-7])\./ {print $2; exit}')"
-  [[ -n "$host" ]] || die "no Tailscale IP on this Mac"
+  local token
   [[ -f "$CONF/token" ]] || { mkdir -p "$CONF"; openssl rand -hex 32 > "$CONF/token"; chmod 600 "$CONF/token"; }
   token="$(tr -d '\n' < "$CONF/token")"
+  local relay; relay="$(cat "$RELAY_URL_FILE" 2>/dev/null || true)"
+  [[ -n "$relay" ]] || die "no relay yet: ferry relay deploy"
   "${a[@]}" shell am broadcast -a $PKG.CONFIGURE -n $PKG/.ConfigReceiver \
-    --es host "$host" --ei port $PORT --es token "$token" >/dev/null
+    --es relay "$relay" --es token "$token" >/dev/null
   "${a[@]}" shell am start -n $PKG/.MainActivity >/dev/null
-  echo "configured for $host:$PORT. On the phone, tap Allow if Android asks about device logs."
+  echo "configured for $relay. On the phone, tap Allow if Android asks about device logs."
+}
+
+# --- relay -----------------------------------------------------------------------------------
+
+relay_deploy() {
+  [[ -f "$CONF/token" ]] || { mkdir -p "$CONF"; openssl rand -hex 32 > "$CONF/token"; chmod 600 "$CONF/token"; }
+  cd "$HERE/relay"
+  [[ -d node_modules ]] || npm ci --no-fund --no-audit
+  local out url
+  out="$(npx wrangler deploy 2>&1)" || { echo "$out" >&2; die "deploy failed (first time: cd $HERE/relay && npx wrangler login)"; }
+  url="$(grep -oE 'https://[a-z0-9.-]+\.workers\.dev' <<< "$out" | head -n 1)"
+  [[ -n "$url" ]] || die "no workers.dev address in wrangler's output"
+  printf 'ferry relay auth v1' | openssl dgst -sha256 -hmac "$(tr -d '\n' < "$CONF/token")" -r | cut -d' ' -f1 | tr -d '\n' \
+    | npx wrangler secret put RELAY_TOKEN >/dev/null
+  echo "wss://${url#https://}" > "$RELAY_URL_FILE"
+  echo "relay: $url"
 }
 
 # --- adb -------------------------------------------------------------------------------------
@@ -364,8 +368,9 @@ case "${1:-}" in
   app)
     case "${2:-}" in
       build) app_build ;;
+      update) app_update ;;
       install) app_install ;;
-      *) die "usage: ferry app build|install" ;;
+      *) die "usage: ferry app build|update|install" ;;
     esac ;;
   logs)
     case "${2:-hub}" in
@@ -379,7 +384,27 @@ case "${1:-}" in
     f="${2:-$(synced_files 1)}"
     [[ -f "$f" ]] || die "no file to preview"
     "$PEEK_BIN" --show "$f" ;;
+  install)
+    [[ -f "${2:-}" ]] || die "usage: ferry install APP.apk"
+    hub_ctl "install $(cd "$(dirname "$2")" && pwd)/$(basename "$2")" ;;
+  apps)
+    case "${2:-}" in
+      "") hub_ctl apps ;;
+      add|remove)
+        [[ -n "${3:-}" ]] || die "usage: ferry apps [add OWNER/REPO | remove APP | update | token]"
+        hub_ctl "apps-$2 $3" ;;
+      update) hub_ctl apps-update ;;
+      token)      # read-only GitHub token for the releases of private repos
+        read -rsp "GitHub token (fine-grained, Contents: read-only): " t; echo
+        [[ -n "$t" ]] || die "no token"
+        (umask 077; printf '%s\n' "$t" > "$CONF/github_token")
+        hub_ctl apps-push ;;
+      *) die "usage: ferry apps [add OWNER/REPO | remove APP | update | token]" ;;
+    esac ;;
+  relay)
+    [[ "${2:-}" == deploy ]] || die "usage: ferry relay deploy"
+    relay_deploy ;;
   adb) shift; cmd_adb "$@" ;;
-  ""|-h|--help|help) sed -n '2,19p' "$0" | sed 's/^# \{0,1\}//' ;;
+  ""|-h|--help|help) sed -n '2,24p' "$0" | sed 's/^# \{0,1\}//' ;;
   *) die "unknown command: $1 (try ferry help)" ;;
 esac

@@ -25,11 +25,17 @@ sandbox_new() {
   cp "$FERRY_SRC" "$FDIR/ferry"
   cp "$TESTS_DIR/fake_ferryd" "$FDIR/hub/ferryd"
   mkdir -p "$FDIR/peek" "$FDIR/android/res" "$FDIR/android/src"
+  # A venv that is already up to date; its python runs the fake hub, which is a bash script.
+  echo "fake==1" > "$FDIR/hub/requirements.txt"
+  mkdir -p "$HOMEDIR/.config/ferry/venv/bin"
+  cp "$FDIR/hub/requirements.txt" "$HOMEDIR/.config/ferry/venv/requirements.txt"
+  printf '#!/bin/bash\nexec /bin/bash "$@"\n' > "$HOMEDIR/.config/ferry/venv/bin/python"
+  chmod +x "$HOMEDIR/.config/ferry/venv/bin/python"
   echo "// peek" > "$FDIR/peek/peek.swift"
   echo "<manifest/>" > "$FDIR/android/AndroidManifest.xml"
   echo "class MainActivity {}" > "$FDIR/android/src/MainActivity.java"
   local f
-  for f in adb osascript launchctl swiftc sleep tail route ifconfig; do
+  for f in adb osascript launchctl swiftc sleep tail route; do
     cp "$TESTS_DIR/fakebin/$f" "$BIN/$f"
   done
   for f in aapt2 d8 zipalign apksigner; do cp "$TESTS_DIR/fakebin/$f" "$SDK/build-tools/36.1.0/$f"; done
@@ -55,7 +61,7 @@ sandbox_clean() {
 # Refuse to continue unless every external tool resolves inside the sandbox.
 sandbox_probe() {
   local tool path
-  for tool in adb osascript launchctl swiftc sleep tail route ifconfig python3; do
+  for tool in adb osascript launchctl swiftc sleep tail route python3; do
     path="$(sbx_env /bin/bash -c 'command -v "$1"' _ "$tool" 2>/dev/null)" || path=""
     case "$path" in
       "$BIN"/*) ;;
@@ -70,7 +76,7 @@ sandbox_probe() {
 sbx_env() {
   env -i HOME="$HOMEDIR" PATH="$BIN:/usr/bin:/bin:/usr/sbin:/sbin" \
     FERRY_TEST_LOG="$LOG" FERRY_TEST_STATE="$S" \
-    FERRY_SHOTS_DIR="$SHOTS" FERRY_SYNC_DIR="$SYNC" FERRY_SYNCTHING_URL=http://127.0.0.1:9 \
+    FERRY_SHOTS_DIR="$SHOTS" FERRY_SYNC_DIR="$SYNC" \
     ANDROID_HOME="$SDK" FERRY_JDK="$JDK" LANG=en_US.UTF-8 \
     ${SBX_EXTRA[@]+"${SBX_EXTRA[@]}"} "$@"
 }
@@ -95,22 +101,6 @@ start_ctl_hub() {  # MODE [PNG]
   done
   echo "control hub did not start: $(cat "$T/hub.out")" >&2
   return 1
-}
-
-# start_syncthing STATE_JSON: fake Syncthing REST on 127.0.0.1 plus an API key in its config.xml.
-start_syncthing() {
-  local cfg="$HOMEDIR/Library/Application Support/Syncthing"
-  mkdir -p "$cfg"
-  printf '<configuration><gui><apikey>KEY123</apikey></gui></configuration>\n' > "$cfg/config.xml"
-  echo "$1" > "$S/syncthing_state.json"
-  "$PYTHON" "$TESTS_DIR/fake_syncthing.py" "$T/st.port" "$S/syncthing_state.json" KEY123 &
-  echo $! >> "$CHILD_PIDS_FILE"; disown
-  local i
-  for ((i = 0; i < 100; i++)); do
-    [[ -s "$T/st.port" ]] && break
-    sleep 0.1
-  done
-  SBX_EXTRA=("FERRY_SYNCTHING_URL=http://127.0.0.1:$(cat "$T/st.port")")
 }
 
 calls() { cat "$LOG"; }

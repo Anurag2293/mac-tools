@@ -12,7 +12,7 @@ public class ClipTile extends TileService {
         Tile t = getQsTile();
         if (t == null) return;
         t.setState(LinkService.isConnected() ? Tile.STATE_INACTIVE : Tile.STATE_UNAVAILABLE);
-        t.setSubtitle(LinkService.isConnected() ? "to Mac" : "Mac offline");
+        t.setSubtitle(LinkService.isConnected() ? null : "Mac offline");
         t.updateTile();
     }
 

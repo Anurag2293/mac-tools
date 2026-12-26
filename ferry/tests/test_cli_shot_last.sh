@@ -1,9 +1,8 @@
 #!/bin/bash
-# `ferry shot` and `ferry last`: hub control socket, adb fallback, synced folder handling.
+# `ferry shot` and `ferry last`: hub control socket and the screenshot folder.
 source "$(dirname "$0")/lib.sh"
 
 make_png() { printf '\211PNG\r\n\032\nFERRYTESTDATA' > "$1"; }
-one_device() { printf 'List of devices attached\nPIXEL123\tdevice\n' > "$S/adb_devices"; }
 count_calls() { calls_matching "$1" | wc -l | tr -d ' '; }
 
 # --- shot ----------------------------------------------------------------------------------------
@@ -29,94 +28,40 @@ test_shot_creates_shots_dir() {
   assert_file "$OUT" "png written into a fresh dir"
 }
 
-test_shot_falls_back_to_adb_when_app_not_connected() {
-  start_ctl_hub real-err || return
-  one_device
-  printf 'ADBPNG' > "$S/screencap"
-  ferry shot
-  assert_rc 0 "shot"
-  assert_contains "$ERR" "ferry: app capture failed (phone app not connected); trying adb" "fallback notice"
-  assert_eq "ADBPNG" "$(cat "$OUT")" "screencap bytes"
-  assert_contains "$(calls)" "adb -s PIXEL123 exec-out screencap -p" "screencap call"
-  assert_eq "1" "$(ls "$SHOTS" | wc -l | tr -d ' ')" "one file left"
-}
-
-test_shot_hub_not_running_falls_back() {
-  one_device
-  printf 'ADBPNG' > "$S/screencap"
-  ferry shot
-  assert_rc 0 "shot"
-  assert_contains "$ERR" "hub not running (ferry setup)" "reason shown"
-  assert_eq "ADBPNG" "$(cat "$OUT")" "screencap bytes"
-}
-
-test_shot_fails_without_phone_and_leaves_nothing() {
+shot_fails() {  # REASON
   ferry shot
   assert_rc 1 "shot"
-  assert_contains "$ERR" "phone not reachable over adb" "message"
+  assert_contains "$ERR" "$1" "reason"
+  assert_eq "" "$OUT" "no path printed"
   assert_eq "0" "$(ls "$SHOTS" | wc -l | tr -d ' ')" "no stray file"
+  assert_eq "0" "$(count_calls '^osascript ')" "clipboard untouched"
 }
 
-test_shot_empty_screencap_is_an_error() {
-  one_device
-  ferry shot
-  assert_rc 1 "shot"
-  assert_contains "$ERR" "screencap returned no data" "message"
-  assert_eq "0" "$(ls "$SHOTS" | wc -l | tr -d ' ')" "empty file removed"
+test_shot_phone_not_connected() {
+  start_ctl_hub real-disconnected || return
+  shot_fails "phone app not connected"
 }
 
-test_shot_uses_hub_adb_connect_when_no_device_listed() {
-  printf '192.168.1.5:41234\n' > "$S/hub_serial"
-  printf 'ADBPNG' > "$S/screencap"
-  ferry shot
-  assert_rc 0 "shot"
-  assert_contains "$(calls)" "ferryd adb-connect" "hub asked to find the phone"
-  assert_contains "$(calls)" "adb -s 192.168.1.5:41234 exec-out screencap -p" "serial from hub used"
-}
+test_shot_hub_not_running() { shot_fails "hub not running (ferry setup)"; }
 
-test_shot_ignores_offline_and_unauthorized_devices() {
-  printf 'List of devices attached\nAAA\toffline\nBBB\tunauthorized\nCCC\tdevice\nDDD\tdevice\n' > "$S/adb_devices"
-  printf 'ADBPNG' > "$S/screencap"
-  ferry shot
-  assert_rc 0 "shot"
-  assert_contains "$(calls)" "adb -s CCC exec-out screencap -p" "first usable device"
-}
-
-test_shot_hub_garbage_reply_falls_back() {
+test_shot_hub_garbage_reply() {
   start_ctl_hub garbage || return
-  one_device
-  printf 'ADBPNG' > "$S/screencap"
-  ferry shot
-  assert_rc 0 "shot"
-  assert_contains "$ERR" "app capture failed (bogus)" "garbage reported"
+  shot_fails "bogus"
 }
 
-test_shot_hub_reply_without_size_falls_back() {
+test_shot_hub_reply_without_size() {
   start_ctl_hub ok-no-size || return
-  one_device
-  printf 'ADBPNG' > "$S/screencap"
-  ferry shot
-  assert_rc 0 "shot"
-  assert_contains "$ERR" "app capture failed" "failure reported"
-  assert_eq "ADBPNG" "$(cat "$OUT")" "adb used"
+  shot_fails "ferry: "
 }
 
-test_shot_hub_empty_reply_falls_back() {
+test_shot_hub_empty_reply() {
   start_ctl_hub empty-reply || return
-  one_device
-  printf 'ADBPNG' > "$S/screencap"
-  ferry shot
-  assert_rc 0 "shot"
-  assert_eq "ADBPNG" "$(cat "$OUT")" "adb used"
+  shot_fails "ferry: "
 }
 
 test_shot_truncated_hub_data_is_not_accepted() {
   start_ctl_hub truncated || return
-  one_device
-  printf 'ADBPNG' > "$S/screencap"
-  ferry shot
-  assert_rc 0 "shot"
-  assert_eq "ADBPNG" "$(cat "$OUT")" "a short read must fall back instead of keeping a corrupt PNG"
+  shot_fails "hub closed the connection mid-screenshot"
 }
 
 # --- clipboard class and quoting -----------------------------------------------------------------
@@ -213,16 +158,17 @@ test_last_copies_the_newest_to_the_clipboard() {
   assert_contains "$(calls)" "POSIX file \"$SYNC/new.png\"" "the newest"
 }
 
-test_last_warns_when_syncthing_is_unreachable() {
+test_last_warns_when_the_hub_is_not_running() {
   echo x > "$SYNC/a.png"
   ferry last
+  assert_rc 0 "last"
   assert_eq "$SYNC/a.png" "$OUT" "still lists"
-  assert_contains "$ERR" "Syncthing not reachable" "unknown state warning"
-  assert_eq "0" "$(count_calls '^sleep ')" "does not wait when unknown"
+  assert_contains "$ERR" "phone not connected; showing what arrived before" "warning"
+  assert_eq "0" "$(count_calls '^sleep ')" "does not wait"
 }
 
 test_last_synced_state_is_silent() {
-  start_syncthing '{"connected": true, "state": "idle", "needFiles": 0}'
+  start_ctl_hub real-ok || return
   echo x > "$SYNC/a.png"
   ferry last
   assert_rc 0 "last"
@@ -230,15 +176,17 @@ test_last_synced_state_is_silent() {
 }
 
 test_last_offline_state_warns() {
-  start_syncthing '{"connected": false, "state": "idle", "needFiles": 0}'
+  start_ctl_hub real-ok || return
+  echo offline > "$S/sync"
   echo x > "$SYNC/a.png"
   ferry last
-  assert_contains "$ERR" "phone not connected to Syncthing" "offline warning"
+  assert_contains "$ERR" "phone not connected" "offline warning"
   assert_eq "$SYNC/a.png" "$OUT" "lists what is there"
 }
 
 test_last_waits_while_syncing_then_gives_up() {
-  start_syncthing '{"connected": true, "state": "scanning", "needFiles": 3}'
+  start_ctl_hub real-ok || return
+  echo syncing > "$S/sync"
   echo x > "$SYNC/a.png"
   ferry last
   assert_contains "$ERR" "still syncing" "syncing warning"
@@ -246,8 +194,9 @@ test_last_waits_while_syncing_then_gives_up() {
 }
 
 test_last_stops_waiting_as_soon_as_synced() {
-  start_syncthing '{"connected": true, "state": "scanning", "needFiles": 3}'
-  printf '#!/bin/bash\nn=$(cat "$FERRY_TEST_STATE/n" 2>/dev/null || echo 0); echo $((n+1)) > "$FERRY_TEST_STATE/n"\n[ $((n+1)) -ge 3 ] && echo "{\\"connected\\": true, \\"state\\": \\"idle\\", \\"needFiles\\": 0}" > "$FERRY_TEST_STATE/syncthing_state.json"\n' > "$S/on_sleep"
+  start_ctl_hub real-ok || return
+  echo syncing > "$S/sync"
+  printf '#!/bin/bash\nn=$(cat "$FERRY_TEST_STATE/n" 2>/dev/null || echo 0); echo $((n+1)) > "$FERRY_TEST_STATE/n"\n[ $((n+1)) -ge 3 ] && echo synced > "$FERRY_TEST_STATE/sync"\n' > "$S/on_sleep"
   chmod +x "$S/on_sleep"
   echo x > "$SYNC/a.png"
   ferry last
@@ -255,63 +204,10 @@ test_last_stops_waiting_as_soon_as_synced() {
   assert_eq "3" "$(count_calls '^sleep 0.5')" "waited three rounds"
 }
 
-test_last_syncthing_rejects_wrong_api_key() {
-  start_syncthing '{"connected": true, "state": "idle", "needFiles": 0}'
-  sed -i '' 's/KEY123/WRONG/' "$HOMEDIR/Library/Application Support/Syncthing/config.xml"
-  echo x > "$SYNC/a.png"
-  ferry last
-  assert_contains "$ERR" "Syncthing not reachable" "403 becomes unknown"
-}
-
-# --- last: adb fallback --------------------------------------------------------------------------
-
-phone_shots() {  # dir name...
-  local d="$1" f i=0; shift
-  mkdir -p "$S/sdcard$d"
-  for f in "$@"; do
-    i=$((i + 1)); echo "data-$f" > "$S/sdcard$d/$f"; touch -t 20261101000$i "$S/sdcard$d/$f"
-  done
-}
-
-test_last_pulls_from_phone_when_no_synced_files() {
-  one_device
-  phone_shots /Pictures/Screenshots a.png b.png c.png
-  ferry last 2
-  assert_rc 0 "last"
-  assert_eq "$SHOTS/c.png
-$SHOTS/b.png" "$OUT" "newest two, newest first"
-  assert_eq "data-c.png" "$(cat "$SHOTS/c.png")" "pulled content"
-  assert_not_contains "$(calls)" "a.png" "older one not pulled"
-  assert_contains "$(calls)" "POSIX file \"$SHOTS/c.png\"" "newest copied"
-}
-
-test_last_does_not_repull_existing_files() {
-  one_device
-  phone_shots /Pictures/Screenshots a.png
-  echo cached > "$SHOTS/a.png"
-  ferry last
-  assert_eq "cached" "$(cat "$SHOTS/a.png")" "kept"
-  assert_eq "0" "$(count_calls '^adb .*pull')" "no pull"
-}
-
-test_last_falls_back_to_dcim_directory() {
-  one_device
-  phone_shots /DCIM/Screenshots z.png
-  ferry last
-  assert_eq "$SHOTS/z.png" "$OUT" "found in DCIM"
-}
-
-test_last_fails_when_phone_has_no_screenshots() {
-  one_device
+test_last_fails_without_any_screenshot() {
   ferry last
   assert_rc 1 "last"
-  assert_contains "$ERR" "no screenshots found on the phone" "message"
-}
-
-test_last_fails_without_phone_or_synced_files() {
-  ferry last
-  assert_rc 1 "last"
-  assert_contains "$ERR" "phone not reachable over adb" "message"
+  assert_contains "$ERR" "no phone screenshots in $SYNC yet" "message"
 }
 
 run_tests

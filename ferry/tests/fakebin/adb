@@ -8,7 +8,8 @@ sub="${1:-}"
 case "$sub" in
   devices) cat "$S/adb_devices" 2>/dev/null || echo "List of devices attached" ;;
   mdns) cat "$S/adb_mdns" 2>/dev/null || echo "List of discovered mdns services" ;;
-  pair|connect|tcpip|install|forward|logcat) cat "$S/adb_out_$sub" 2>/dev/null || true ;;
+  get-state) echo device ;;
+  pair|connect|disconnect|tcpip|install|forward|logcat) cat "$S/adb_out_$sub" 2>/dev/null || true ;;
   exec-out) cat "$S/screencap" 2>/dev/null || true ;;
   pull)
     src="${2/#\/sdcard/$S/sdcard}"

@@ -310,9 +310,15 @@ class StateCase(HubTestCase):
             t.join()
         self.assertEqual(results.count(True), 1)
 
+    def test_text_copied_before_the_latest_mac_copy_is_dropped(self):
+        st = ferryd.State()
+        st.copied_at = 2000
+        self.assertFalse(st.from_phone("old", copied_at=1999))
+        self.assertTrue(st.from_phone("new", copied_at=2001))
+        self.assertEqual(self.shown, [("new", False)])
+
     def test_fields_start_empty(self):
         st = ferryd.State()
-        self.assertIsNone(st.session)
         self.assertIsNone(st.own_change)
         self.assertIsNone(st.sent_image)
 
@@ -326,40 +332,6 @@ class FakeLink:
     def send(self, hdr, data=None):
         self.sent.append((hdr, data))
         return self.accept
-
-
-class PushText(HubTestCase):
-    def test_uses_the_app_link_when_connected(self):
-        link = FakeLink()
-        st = ferryd.State()
-        self.assertTrue(ferryd.push_text(st, link, "hi"))
-        self.assertEqual(link.sent, [({"t": "clip", "text": "hi"}, None)])
-
-    def test_reports_failure_when_the_app_link_refuses(self):
-        link = FakeLink(accept=False)
-        self.assertFalse(ferryd.push_text(ferryd.State(), link, "hi"))
-
-    def test_app_link_wins_over_an_adb_session(self):
-        st = ferryd.State()
-        st.session = mock.MagicMock()
-        link = FakeLink()
-        ferryd.push_text(st, link, "hi")
-        st.session.send_clipboard.assert_not_called()
-
-    def test_falls_back_to_a_live_adb_session(self):
-        st = ferryd.State()
-        st.session = mock.MagicMock()
-        st.session.dead.is_set.return_value = False
-        self.assertTrue(ferryd.push_text(st, FakeLink(connected=False), "hi"))
-        st.session.send_clipboard.assert_called_once_with("hi")
-
-    def test_dead_session_and_no_session_fail(self):
-        st = ferryd.State()
-        self.assertFalse(ferryd.push_text(st, FakeLink(connected=False), "hi"))
-        st.session = mock.MagicMock()
-        st.session.dead.is_set.return_value = True
-        self.assertFalse(ferryd.push_text(st, FakeLink(connected=False), "hi"))
-        st.session.send_clipboard.assert_not_called()
 
 
 class StopLoop(Exception):
@@ -401,7 +373,8 @@ class WatchMac(HubTestCase):
     def test_new_text_is_pushed_and_marked_synced(self):
         link = FakeLink()
         st = self.run_watch(link, ["copied on mac"])
-        self.assertEqual(link.sent, [({"t": "clip", "text": "copied on mac"}, None)])
+        self.assertEqual(link.sent, [({"t": "clip", "text": "copied on mac", "ts": st.copied_at}, None)])
+        self.assertGreater(st.copied_at, 0)
         self.assertEqual(st.synced, "copied on mac")
         self.assertIn("Mac -> phone (13 chars)", self.log_text())
 
@@ -428,18 +401,28 @@ class WatchMac(HubTestCase):
         self.run_watch(link, ["", ""])
         self.assertEqual(link.sent, [])
 
-    def test_adb_transport_is_labelled_in_the_log(self):
-        st = ferryd.State()
-        st.session = mock.MagicMock()
-        st.session.dead.is_set.return_value = False
-        self.run_watch(FakeLink(connected=False), ["via adb"], state=st)
-        self.assertIn("Mac -> phone (7 chars, adb)", self.log_text())
-        st.session.send_clipboard.assert_called_once_with("via adb")
+    def test_text_copied_while_the_phone_is_away_is_sent_when_it_returns(self):
+        link = FakeLink(connected=False)
+        texts = iter(["a", "b"])
+
+        def mac_get():
+            t = next(texts, None)
+            if t is None:
+                link.connected = True
+            return t or "b"
+
+        state = ferryd.State()
+        sleeps = iter([0, 0, 0])
+        with mock.patch.object(ferryd, "mac_get", mac_get), \
+                mock.patch.object(ferryd.time, "sleep", lambda s: next(sleeps)), \
+                self.assertRaises(StopIteration):
+            ferryd.watch_mac(state, link)
+        self.assertEqual([h["text"] for h, _ in link.sent], ["b"])
 
     def test_changed_pasteboard_without_text_sends_the_image(self):
         link = FakeLink()
         st = self.run_watch(link, ["", ""], ccs=[1, 2, 2], images=[b"PNGBYTES"])
-        self.assertEqual(link.sent, [({"t": "clip_img", "mime": "image/png"}, b"PNGBYTES")])
+        self.assertEqual(link.sent, [({"t": "clip_img", "mime": "image/png", "ts": st.copied_at}, b"PNGBYTES")])
         self.assertEqual(st.sent_image, hashlib.sha256(b"PNGBYTES").digest())
 
     def test_image_is_sent_once_per_pasteboard_change(self):

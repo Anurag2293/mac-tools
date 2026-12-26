@@ -9,10 +9,8 @@ import android.content.SharedPreferences;
 public class ConfigReceiver extends BroadcastReceiver {
     @Override public void onReceive(Context c, Intent i) {
         SharedPreferences.Editor e = Prefs.get(c).edit();
-        if (i.hasExtra("host")) e.putString("host", i.getStringExtra("host"));
-        if (i.hasExtra("port")) e.putInt("port", i.getIntExtra("port", Prefs.DEFAULT_PORT));
+        if (i.hasExtra("relay")) e.putString("relay", i.getStringExtra("relay"));
         if (i.hasExtra("token")) e.putString("token", i.getStringExtra("token"));
-        if (i.hasExtra("auto_clip")) e.putBoolean("auto_clip", i.getBooleanExtra("auto_clip", true));
         e.commit();
         LinkService.start(c);
         try {
@@ -20,6 +18,6 @@ public class ConfigReceiver extends BroadcastReceiver {
         } catch (RuntimeException ignored) {
         }
         setResultCode(1);
-        setResultData("configured host=" + Prefs.host(c) + " port=" + Prefs.port(c));
+        setResultData("configured relay=" + Prefs.relay(c));
     }
 }

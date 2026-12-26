@@ -37,7 +37,7 @@ test_unknown_command_fails() {
 test_app_usage() {
   ferry app
   assert_rc 1 "app without subcommand"
-  assert_contains "$ERR" "usage: ferry app build|install" "app usage"
+  assert_contains "$ERR" "usage: ferry app build|update|install" "app usage"
   ferry app frob
   assert_rc 1 "app bad subcommand"
 }
@@ -96,6 +96,15 @@ test_peek_defaults_to_newest_synced_screenshot() {
   ferry peek
   assert_rc 0 "peek default"
   assert_contains "$(calls)" "peek --show $SYNC/new.png" "newest file"
+}
+
+test_install_apps_and_relay_usage() {
+  local a
+  for a in "install" "install $T/none.apk" "apps add" "apps remove" "apps bogus" "relay" "relay bogus"; do
+    ferry $a
+    assert_rc 1 "$a"
+    assert_contains "$ERR" "usage: ferry ${a%% *}" "usage for [$a]"
+  done
 }
 
 run_tests

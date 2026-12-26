@@ -1,6 +1,7 @@
 #!/bin/bash
 [ -n "${FERRY_TEST_LOG:-}" ] || { echo "fake aapt2 run outside the test sandbox" >&2; exit 99; }
 echo "aapt2 $*" >> "$FERRY_TEST_LOG"
+if [ "${1:-}" = dump ]; then echo "package: name='com.anurag.ferry' versionCode='77' versionName='1.77'"; exit 0; fi
 out=""
 for ((i = 1; i <= $#; i++)); do
   if [ "${!i}" = "-o" ]; then j=$((i + 1)); out="${!j}"; fi

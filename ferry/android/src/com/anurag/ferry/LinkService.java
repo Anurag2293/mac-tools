@@ -1,59 +1,62 @@
 package com.anurag.ferry;
 
+import android.app.AlarmManager;
 import android.app.KeyguardManager;
 import android.app.Notification;
 import android.app.NotificationChannel;
 import android.app.NotificationManager;
 import android.app.PendingIntent;
 import android.app.Service;
+import android.content.BroadcastReceiver;
 import android.content.ClipData;
 import android.content.ClipboardManager;
 import android.content.Context;
 import android.content.Intent;
+import android.content.IntentFilter;
 import android.content.pm.ServiceInfo;
 import android.net.ConnectivityManager;
 import android.net.Network;
 import android.net.Uri;
-import android.os.Build;
 import android.os.Handler;
 import android.os.IBinder;
 import android.os.Looper;
 import android.os.PowerManager;
+import android.os.SystemClock;
 import android.util.Log;
-import java.io.BufferedInputStream;
-import java.io.BufferedOutputStream;
-import java.io.DataInputStream;
-import java.io.DataOutputStream;
 import java.io.File;
 import java.io.FileOutputStream;
 import java.io.IOException;
-import java.net.InetSocketAddress;
-import java.net.Socket;
 import java.util.Arrays;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import org.json.JSONException;
 import org.json.JSONObject;
 
-/** Keeps one TCP connection to the Mac (over Tailscale) and routes messages both ways. */
-public class LinkService extends Service {
+/** Runs all the time: keeps the relay link up and moves the clipboard and live screenshots over it. */
+public class LinkService extends Service implements RelayLink.Events {
     static final String TAG = "Ferry";
     static final String CHANNEL = "link";
     static final String ACTION_RECONNECT = "com.anurag.ferry.RECONNECT";
-    static final int VERSION = 1;
+    static final String ACTION_CHECK = "com.anurag.ferry.CHECK";
+    private static final long CHECK_EVERY = AlarmManager.INTERVAL_FIFTEEN_MINUTES;
 
     static volatile LinkService instance;
 
     private final Handler main = new Handler(Looper.getMainLooper());
     private final ExecutorService sendQueue = Executors.newSingleThreadExecutor();
-    private final Object wake = new Object();
-    private volatile boolean running;
-    private volatile boolean connected;
-    private volatile String status = "Starting";
-    private Socket sock;
-    private DataOutputStream out;
     private ClipboardManager clipboard;
     private ClipWatcher watcher;
-    private ConnectivityManager.NetworkCallback netCallback;
+    RelayLink relay;
+    Updates updates;
+    private Frame waitingClip;       // latest copy the Mac has not received yet (sendQueue only)
+    private volatile long lastCopyAt;
+    private final BroadcastReceiver screenOn = new BroadcastReceiver() {
+        @Override public void onReceive(Context c, Intent i) { relay.check(); }
+    };
+    private final ConnectivityManager.NetworkCallback netCallback = new ConnectivityManager.NetworkCallback() {
+        @Override public void onAvailable(Network n) { relay.reconnect(); }
+        @Override public void onLost(Network n) { relay.reconnect(); }
+    };
     private final ClipboardManager.OnPrimaryClipChangedListener clipListener = () -> onClipChangedHint("listener");
 
     // Echo suppression: what we last put on the phone clipboard ourselves.
@@ -75,7 +78,7 @@ public class LinkService extends Service {
 
     static boolean isConnected() {
         LinkService s = instance;
-        return s != null && s.connected;
+        return s != null && s.relay.isReady();
     }
 
     static boolean autoClipReady() {
@@ -83,24 +86,31 @@ public class LinkService extends Service {
         return s != null && s.watcher.isVerified();
     }
 
+    /** Our screen is in front: Android shows the log access question only now. */
     static void onUiVisible() {
         LinkService s = instance;
-        if (s != null && Prefs.autoClip(s)) s.watcher.restartIfUnverified();
+        if (s != null && Prefs.on(s, Prefs.CLIPBOARD)) s.watcher.restartIfUnverified();
     }
 
-    void watcherStateChanged() {
-        main.post(() -> getSystemService(NotificationManager.class).notify(1, buildNotification()));
-    }
-
-    static String currentStatus() {
+    /** A feature was switched on or off, or got its permission. */
+    static void featuresChanged() {
         LinkService s = instance;
-        return s == null ? "Service not running" : s.status;
+        if (s == null) return;
+        s.relay.outbox.poke();
+        s.updateNotification();
+        s.updates.checkSoon();
+        onUiVisible();
     }
+
+    void watcherStateChanged() { updateNotification(); }
 
     @Override public IBinder onBind(Intent i) { return null; }
 
     @Override public void onCreate() {
         super.onCreate();
+        relay = new RelayLink(this, this);
+        updates = new Updates(this);
+        watcher = new ClipWatcher(this);
         instance = this;
         NotificationManager nm = getSystemService(NotificationManager.class);
         nm.createNotificationChannel(new NotificationChannel(CHANNEL, "Connection to Mac", NotificationManager.IMPORTANCE_MIN));
@@ -108,144 +118,104 @@ public class LinkService extends Service {
 
         clipboard = getSystemService(ClipboardManager.class);
         clipboard.addPrimaryClipChangedListener(clipListener);
-        watcher = new ClipWatcher(this);
         watcher.start();
-
-        netCallback = new ConnectivityManager.NetworkCallback() {
-            @Override public void onAvailable(Network n) { kick(); }
-            @Override public void onLost(Network n) { closeSocket(); kick(); }
-        };
+        ShotService.ensureOff(this);
+        relay.start();
         getSystemService(ConnectivityManager.class).registerDefaultNetworkCallback(netCallback);
-
-        running = true;
-        new Thread(this::loop, "link").start();
+        registerReceiver(screenOn, new IntentFilter(Intent.ACTION_SCREEN_ON));
+        scheduleCheck();
     }
 
     @Override public int onStartCommand(Intent intent, int flags, int startId) {
         if (intent != null && ACTION_RECONNECT.equals(intent.getAction())) {
-            closeSocket();
-            kick();
+            relay.reconnect();
+        } else if (intent != null && ACTION_CHECK.equals(intent.getAction())) {
+            relay.check();
+            updates.checkSoon();
+            scheduleCheck();
         }
         return START_STICKY;
     }
 
+    /** While the phone sleeps nothing else notices a connection that died; this does. Also looks for app updates. */
+    private void scheduleCheck() {
+        getSystemService(AlarmManager.class).setAndAllowWhileIdle(AlarmManager.ELAPSED_REALTIME_WAKEUP,
+                SystemClock.elapsedRealtime() + CHECK_EVERY,
+                PendingIntent.getForegroundService(this, 3, new Intent(this, LinkService.class).setAction(ACTION_CHECK),
+                        PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_UPDATE_CURRENT));
+    }
+
     @Override public void onDestroy() {
-        running = false;
-        closeSocket();
-        kick();
+        relay.stop();
+        unregisterReceiver(screenOn);
         watcher.stop();
         clipboard.removePrimaryClipChangedListener(clipListener);
-        try {
-            getSystemService(ConnectivityManager.class).unregisterNetworkCallback(netCallback);
-        } catch (RuntimeException ignored) {
-        }
+        getSystemService(ConnectivityManager.class).unregisterNetworkCallback(netCallback);
         instance = null;
         super.onDestroy();
     }
 
-    // --- connection ------------------------------------------------------------------------
+    // --- messages --------------------------------------------------------------------------
 
-    private void kick() {
-        synchronized (wake) { wake.notifyAll(); }
-    }
-
-    private void sleepWake(long ms) {
-        synchronized (wake) {
-            try { wake.wait(ms); } catch (InterruptedException ignored) { }
-        }
-    }
-
-    private void setStatus(String s, boolean isConnected) {
-        if (s.equals(status) && isConnected == connected) return;
-        status = s;
-        connected = isConnected;
-        Log.i(TAG, s);
-        main.post(() -> getSystemService(NotificationManager.class).notify(1, buildNotification()));
-    }
-
-    private void loop() {
-        long backoff = 1000;
-        while (running) {
-            String host = Prefs.host(this);
-            if (host.isEmpty()) {
-                setStatus("Not set up (run ferry app install on the Mac)", false);
-                sleepWake(60000);
-                continue;
-            }
-            try {
-                Socket s = new Socket();
-                s.connect(new InetSocketAddress(host, Prefs.port(this)), 10000);
-                s.setTcpNoDelay(true);
-                s.setKeepAlive(true);
-                s.setSoTimeout(75000);  // the Mac pings every 20 s
-                DataInputStream in = new DataInputStream(new BufferedInputStream(s.getInputStream()));
-                synchronized (this) {
-                    sock = s;
-                    out = new DataOutputStream(new BufferedOutputStream(s.getOutputStream(), 65536));
-                    Frame.write(out, Frame.obj("t", "hello", "token", Prefs.token(this), "version", VERSION,
-                            "model", Build.MODEL), null);
-                }
-                Frame reply = Frame.read(in);
-                if (!"welcome".equals(reply.type())) throw new IOException("rejected: " + reply.h.optString("err"));
-                setStatus("Connected to Mac", true);
-                backoff = 1000;
-                while (running) handle(Frame.read(in));
-            } catch (IOException | RuntimeException e) {
-                if (running) setStatus("Disconnected: " + e.getMessage(), false);
-            } finally {
-                closeSocket();
-            }
-            if (running) {
-                sleepWake(backoff);
-                backoff = Math.min(backoff * 2, 30000);
-            }
-        }
-    }
-
-    private synchronized void closeSocket() {
-        connected = false;
-        if (sock != null) {
-            try { sock.close(); } catch (IOException ignored) { }
-        }
-        sock = null;
-        out = null;
+    @Override public void onRelayState() {
+        updateNotification();
+        if (relay.isReady()) sendQueue.execute(this::flushClip);
     }
 
     void send(JSONObject h, byte[] data) {
+        sendQueue.execute(() -> relay.send(h, data));
+    }
+
+    /** The latest copy is kept until the Mac can take it; older ones are not worth sending. */
+    private void sendClip(JSONObject h, byte[] data) {
+        lastCopyAt = System.currentTimeMillis();
+        try { h.put("ts", lastCopyAt); } catch (JSONException ignored) { }
         sendQueue.execute(() -> {
-            synchronized (this) {
-                if (out == null) return;
-                try {
-                    Frame.write(out, h, data);
-                } catch (IOException e) {
-                    Log.w(TAG, "send failed: " + e);
-                    closeSocket();
-                }
-            }
+            waitingClip = new Frame(h, data);
+            flushClip();
         });
     }
 
-    private void handle(Frame f) {
+    private void flushClip() {
+        if (waitingClip != null && relay.send(waitingClip.h, waitingClip.data)) waitingClip = null;
+    }
+
+    @Override public void onRelayFrame(Frame f) {
+        String id = f.h.optString("id");
         switch (f.type()) {
-            case "ping":
-                send(Frame.obj("t", "pong"), null);
-                break;
             case "clip":
-                setClipText(f.h.optString("text"));
+                if (takesClip(f)) setClipText(f.h.optString("text"));
                 break;
             case "clip_img":
-                if (f.data != null) setClipImage(f.h.optString("mime", "image/png"), f.data);
+                if (takesClip(f) && f.data != null) setClipImage(f.h.optString("mime", "image/png"), f.data);
                 break;
             case "shot":
-                String id = f.h.optString("id");
-                ShotService.capture((png, err) -> {
+                if (!Prefs.on(this, Prefs.LIVE)) {
+                    send(Frame.obj("t", "shot", "id", id, "ok", false, "err", "Live view is off in the Ferry app"), null);
+                    break;
+                }
+                ShotService.capture(this, (png, err) -> {
                     if (png != null) send(Frame.obj("t", "shot", "id", id, "ok", true), png);
                     else send(Frame.obj("t", "shot", "id", id, "ok", false, "err", err), null);
                 });
                 break;
+            case "apps":
+                send(Frame.obj("t", "apps", "id", id, "apps", Installer.describe(this, f.h.optJSONArray("pkgs"))), null);
+                break;
+            case "updates":
+                updates.handle(f.h, this);
+                break;
+            case "adb":
+                AdbPort.open(this, (port, err) -> send(Frame.obj("t", "adb", "id", id, "port", port,
+                        "err", err == null ? "" : err), null));
+                break;
             default:
                 Log.w(TAG, "unknown message " + f.type());
         }
+    }
+
+    private boolean takesClip(Frame f) {
+        return Prefs.on(this, Prefs.CLIPBOARD) && f.h.optLong("ts", Long.MAX_VALUE) >= lastCopyAt;  // not older than ours
     }
 
     // --- clipboard: Mac -> phone ------------------------------------------------------------
@@ -285,7 +255,7 @@ public class LinkService extends Service {
 
     /** Something changed the clipboard (seen in logcat or via our listener). Read it if we can. */
     void onClipChangedHint(String source) {
-        if (!Prefs.autoClip(this)) return;
+        if (!Prefs.on(this, Prefs.CLIPBOARD)) return;
         long now = System.currentTimeMillis();
         if (now - lastSetAt < 2000 || now - lastOwnRead < 1500 || now - lastTrigger < 700) return;
         lastTrigger = now;
@@ -308,19 +278,19 @@ public class LinkService extends Service {
 
     boolean sendClipText(String text, boolean share, boolean sensitive) {
         if (!share && text.equals(lastSetText) && System.currentTimeMillis() - lastSetAt < 10000) return false;
-        send(Frame.obj("t", "clip", "text", text, "share", share, "sensitive", sensitive), null);
+        sendClip(Frame.obj("t", "clip", "text", text, "share", share, "sensitive", sensitive), null);
         return true;
     }
 
     void sendClipImage(String mime, byte[] data) {
-        send(Frame.obj("t", "clip_img", "mime", mime), data);
-    }
-
-    void sendFile(String name, String mime, byte[] data) {
-        send(Frame.obj("t", "file", "name", name, "mime", mime), data);
+        sendClip(Frame.obj("t", "clip_img", "mime", mime), data);
     }
 
     // --- notification -------------------------------------------------------------------------
+
+    private void updateNotification() {
+        main.post(() -> getSystemService(NotificationManager.class).notify(1, buildNotification()));
+    }
 
     private Notification buildNotification() {
         PendingIntent open = PendingIntent.getActivity(this, 0, new Intent(this, MainActivity.class),
@@ -329,17 +299,15 @@ public class LinkService extends Service {
                 new Intent(this, ClipReadActivity.class).putExtra("manual", true)
                         .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
                 PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_UPDATE_CURRENT);
-        return new Notification.Builder(this, CHANNEL)
+        Notification.Builder b = new Notification.Builder(this, CHANNEL)
                 .setSmallIcon(R.drawable.ic_ferry_mono)
-                .setContentTitle(connected ? "Connected to Mac" : "Not connected to Mac")
-                .setContentText(!connected ? status
-                        : (Prefs.autoClip(this) && ClipWatcher.canReadLogs(this) && !watcher.isVerified())
-                        ? "Tap to turn on automatic clipboard (approve log access)"
-                        : "Clipboard sync and screenshots are on")
+                .setContentTitle(isConnected() ? "Connected" : "Mac offline")
                 .setContentIntent(open)
                 .addAction(new Notification.Action.Builder(null, "Send clipboard", sendClip).build())
                 .setOngoing(true)
-                .setShowWhen(false)
-                .build();
+                .setShowWhen(false);
+        if (Prefs.on(this, Prefs.CLIPBOARD) && ClipWatcher.canReadLogs(this) && !watcher.isVerified())
+            b.setContentText("Clipboard: tap to allow");
+        return b.build();
     }
 }

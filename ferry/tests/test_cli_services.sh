@@ -14,22 +14,22 @@ test_status_everything_down() {
   assert_contains "$OUT" "hub:             not installed" "hub"
   assert_contains "$OUT" "phone app:       hub not running (ferry setup)" "phone app"
   assert_contains "$OUT" "corner previews: not installed" "peek"
-  assert_contains "$OUT" "screenshot sync: unknown (Syncthing -> $SYNC)" "sync"
-  assert_contains "$OUT" "adb:             not connected (only needed for ferry app install)" "adb"
+  assert_contains "$OUT" "relay:           hub not running (ferry setup)" "relay"
+  assert_contains "$OUT" "adb:             not connected (not needed)" "adb"
 }
 
 test_status_everything_up() {
   running_agent com.anurag.ferry
   running_agent com.anurag.ferry-peek
   start_ctl_hub real-connected || return
-  start_syncthing '{"connected": true, "state": "idle", "needFiles": 0}'
   printf 'List of devices attached\nPIXEL123\tdevice\n' > "$S/adb_devices"
   ferry status
   assert_rc 0 "status"
   assert_contains "$OUT" "hub:             running" "hub"
   assert_contains "$OUT" "phone app:       connected Pixel 7 Pro" "phone app"
   assert_contains "$OUT" "corner previews: running" "peek"
-  assert_contains "$OUT" "screenshot sync: synced" "sync"
+  assert_contains "$OUT" "screenshot sync: synced (-> $SYNC)" "sync"
+  assert_contains "$OUT" "relay:           online" "relay"
   assert_contains "$OUT" "adb:             PIXEL123" "adb"
 }
 
@@ -117,6 +117,26 @@ test_setup_gives_up_after_ten_bootstrap_failures() {
   assert_eq "10" "$(count_calls '^launchctl bootstrap')" "ten attempts"
 }
 
+test_setup_rebuilds_the_venv_when_requirements_change() {
+  rm "$BIN/python3"
+  cat > "$BIN/python3" <<'SH'
+#!/bin/bash
+echo "python3 $*" >> "$FERRY_TEST_LOG"
+rm -rf "$4"; mkdir -p "$4/bin"
+printf '#!/bin/bash\necho "pip $*" >> "$FERRY_TEST_LOG"\n' > "$4/bin/pip"
+printf '#!/bin/bash\nexec /bin/bash "$@"\n' > "$4/bin/python"
+chmod +x "$4/bin/pip" "$4/bin/python"
+SH
+  chmod +x "$BIN/python3"
+  echo "fake==2" > "$FDIR/hub/requirements.txt"
+  ferry setup
+  assert_rc 0 "setup"
+  assert_contains "$(calls)" "python3 -m venv --clear $HOMEDIR/.config/ferry/venv" "venv rebuilt"
+  assert_contains "$(calls)" "-r $FDIR/hub/requirements.txt" "requirements installed"
+  ferry setup
+  assert_eq "1" "$(count_calls '^pip ')" "not again while they are unchanged"
+}
+
 test_setup_stops_when_peek_build_fails() {
   touch "$S/swiftc_fail"
   ferry setup
@@ -126,7 +146,7 @@ test_setup_stops_when_peek_build_fails() {
 }
 
 test_setup_creates_missing_launchagents_dir() {
-  rm -rf "$HOMEDIR/Library" "$HOMEDIR/.config"
+  rm -rf "$HOMEDIR/Library"
   ferry setup
   assert_rc 0 "setup"
   assert_file "$HOMEDIR/$PEEK_PLIST_REL" "plist"

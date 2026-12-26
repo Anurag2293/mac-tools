@@ -1,7 +1,8 @@
 """Control-socket peer for the CLI tests: python3 fake_ctl_hub.py MODE [PNG].
 
-Modes: real-ok, real-err, real-connected, real-disconnected run the real ferryd.serve_control
+Modes: real-ok, real-connected, real-disconnected run the real ferryd.serve_control
 with a stub link; garbage, truncated, ok-no-size, empty-reply answer with hand-written replies.
+The state files `sync` and `adb_port` set what the stub answers to those commands.
 Binds only HOME/.config/ferry/ctl.sock (HOME is the test sandbox).
 """
 import importlib.machinery
@@ -19,6 +20,7 @@ if not str(home).startswith("/private/tmp/ferry-test."):
 
 mode = sys.argv[1]
 png = Path(sys.argv[2]).read_bytes() if len(sys.argv) > 2 else b""
+state = Path(os.environ["FERRY_TEST_STATE"])
 sock_path = home / ".config/ferry/ctl.sock"
 
 loader = importlib.machinery.SourceFileLoader("ferryd_ctl", str(HERE.parent / "hub/ferryd"))
@@ -34,9 +36,22 @@ class StubLink:
     def __init__(self, mode):
         self.mode = mode
 
-    @property
-    def connected(self):
-        return self.mode != "real-disconnected"
+    def status(self):
+        return "disconnected" if self.mode == "real-disconnected" else f"connected {self.model}"
+
+    def relay_status(self):
+        return "online"
+
+    def sync_status(self):
+        f = state / "sync"
+        return f.read_text().strip() if f.exists() else "synced"
+
+    def adb_port(self):
+        f = state / "adb_port"
+        return (f.read_text().strip(), None) if f.exists() else (None, "phone app not connected")
+
+    def update_app(self):
+        return "sent 77"
 
     def screenshot(self, timeout=15):
         if self.mode == "real-ok":

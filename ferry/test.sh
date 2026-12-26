@@ -1,6 +1,6 @@
 #!/bin/bash
 # Runs every ferry test group against fakes and a temporary HOME; never touches the real hub, launchd,
-# adb, the phone or ~/.config/ferry. Exits non-zero if any group fails.
+# adb, the phone or the files in ~/.config/ferry (two groups borrow the Python venv there). Exits non-zero if any group fails.
 HERE="$(cd "$(dirname "$0")" && pwd)"
 TESTS="$HERE/tests"
 PY="${FERRY_TEST_PYTHON:-$(command -v python3)}"
@@ -35,6 +35,25 @@ for t in "$TESTS"/test_cli_*.sh; do
 done
 run_group "hub" "$PY" "$TESTS/run_py.py"
 run_group "java" /bin/bash "$TESTS/run_java.sh"
+
+# The next two need ferry's own venv (`ferry setup`), and the relay its node_modules; else they are skipped.
+run_unittest() {  # NEEDED_FILE CMD...
+  local need="$1" out rc=0 n
+  shift
+  if [[ ! -e "$need" ]]; then echo "missing $need: skipping"; echo "RESULT passed=0 failed=0 skipped=1"; return 0; fi
+  out="$("$@" 2>&1)" || rc=$?
+  echo "$out"
+  n="$(sed -nE 's/^Ran ([0-9]+) tests?.*/\1/p' <<< "$out" | tail -n 1)"
+  if [[ "$rc" -eq 0 ]]; then echo "RESULT passed=${n:-0} failed=0 skipped=0"; else echo "RESULT passed=0 failed=1 skipped=0"; fi
+  return "$rc"
+}
+VENV_PY="$HOME/.config/ferry/venv/bin/python"
+run_group "apps" run_unittest "$VENV_PY" "$VENV_PY" "$HERE/hub/test/test_apps.py"
+if [[ -e "$VENV_PY" ]]; then
+  run_group "relay" run_unittest "$HERE/relay/node_modules" "$HERE/relay/test/test.sh"
+else
+  run_group "relay" run_unittest "$VENV_PY"
+fi
 
 echo
 printf '%-22s %7s %7s %7s\n' group passed failed skipped

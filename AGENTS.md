@@ -13,8 +13,7 @@ read it before changing a tool.
 - Commit messages start with the tool name: `ferry: show copied text in a corner card`.
 - `fileview/`, `kao-redirect/` and `.archive/` are local-only and gitignored. Build outputs
   (`.build/`, `mac-use/bin/`) are gitignored too.
-- `~/Code/tools` is a symlink to this repo. Keep it: Helium loads kao-redirect as an unpacked
-  extension from `~/Code/tools/kao-redirect`, and a new path would make it a new extension.
+- Helium loads kao-redirect as an unpacked extension from `~/Code/mac-tools/kao-redirect`.
 - `launchctl bootstrap` right after `bootout` fails with error 5, so install commands must retry it.
 
 ## Build and apply changes
@@ -27,9 +26,10 @@ read it before changing a tool.
   - lens: `lens build` (or `lens setup`); a rebuild invalidates its Screen Recording and Input
     Monitoring grants, and `lens setup` resets them so macOS asks again
 - ferry: after editing the hub or peek, run `ferry setup`. After editing the Android app
-  (`ferry/android/`, plain Java, no Gradle), run `ferry app install`. `ferry status` checks
+  (`ferry/android/`, plain Java, no Gradle), run `ferry app update` (`ferry app install` over adb for
+  new permissions). After editing `ferry/relay/`, run `relay/test/test.sh`, then `ferry relay deploy`. `ferry status` checks
   everything. Never delete `~/.config/ferry/release.keystore`: a new key forces an uninstall on the
-  phone. Before changing the clipboard trigger, the app build or Syncthing, read "Gotchas" in
+  phone. Before changing the clipboard trigger or the app build, read "Gotchas" in
   `ferry/README.md`.
 - mac-use: `Sources/mac-use/Standard.swift` is the MCP server's instructions and must say the same
   as `STANDARD.md`. Change both, then run `mac-use/build.sh`.

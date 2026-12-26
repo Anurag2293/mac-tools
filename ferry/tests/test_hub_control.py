@@ -1,4 +1,4 @@
-"""Control socket (ferry shot/status), launchd install/uninstall/status, and subcommand dispatch."""
+"""Control socket (ferry shot/status), launchd install/uninstall, and subcommand dispatch."""
 import contextlib
 import io
 import os
@@ -25,6 +25,23 @@ class StubLink:
     @property
     def connected(self):
         return self._connected
+
+    def status(self):
+        return f"connected {self.model}" if self._connected else "disconnected"
+
+    def relay_status(self):
+        return "online"
+
+    def sync_status(self):
+        return "synced"
+
+    def adb_port(self):
+        return (41234, None) if self._connected else (None, "phone app not connected")
+
+    def update_app(self):
+        return "up to date (5)"
+
+    apps = None
 
     def screenshot(self, timeout=15):
         self.shots += 1
@@ -100,21 +117,36 @@ class ServeControl(ControlCase):
         path = self.serve(StubLink(shot=(b"", None)))
         self.assertEqual(self.ask(path, b"shot\n"), b"err None\n")
 
-    def test_commands_work_without_a_trailing_newline_and_with_whitespace(self):
+    def test_whitespace_around_a_command_is_ignored(self):
         path = self.serve(StubLink())
-        self.assertTrue(self.ask(path, b"status").startswith(b"ok connected"))
         self.assertTrue(self.ask(path, b"  status \r\n").startswith(b"ok connected"))
 
     def test_unknown_commands(self):
         path = self.serve(StubLink())
-        for payload in (b"bogus\n", b"\n", b"SHOT\n", b"Status\n", b"status extra\n", b"shot;status\n",
-                        b"\xff\xfe\n", b"x" * 500, b"shot\x00\n"):
+        for payload in (b"bogus\n", b"\n", b"SHOT\n", b"Status\n", b"shot;status\n",
+                        b"\xff\xfe\n", b"x" * 500 + b"\n", b"shot\x00\n"):
             with self.subTest(payload=payload[:20]):
                 self.assertEqual(self.ask(path, payload), b"err unknown command\n")
 
-    def test_only_the_first_64_bytes_are_considered(self):
+    def test_relay_sync_adb_and_update(self):
         path = self.serve(StubLink())
-        self.assertTrue(self.ask(path, b"status" + b" " * 200).startswith(b"ok connected"))
+        for cmd, want in ((b"relay", b"ok online\n"), (b"sync", b"ok synced\n"), (b"adb", b"ok 41234\n"),
+                          (b"update", b"ok up to date (5)\n")):
+            with self.subTest(cmd=cmd):
+                self.assertEqual(self.ask(path, cmd + b"\n"), want)
+
+    def test_adb_error(self):
+        path = self.serve(StubLink(connected=False))
+        self.assertEqual(self.ask(path, b"adb\n"), b"err phone app not connected\n")
+
+    def test_app_commands_need_the_relay(self):
+        import types
+        fake = types.SimpleNamespace(Failed=type("Failed", (Exception,), {}))
+        with mock.patch.dict(sys.modules, {"apps": fake}):
+            path = self.serve(StubLink())
+            for cmd in (b"install /x.apk", b"apps", b"apps-add o/r", b"apps-remove x", b"apps-update", b"apps-push"):
+                with self.subTest(cmd=cmd):
+                    self.assertEqual(self.ask(path, cmd + b"\n"), b"err the relay is not set up (ferry relay deploy)\n")
 
     def test_client_that_disconnects_without_a_command_does_not_break_the_server(self):
         path = self.serve(StubLink())
@@ -230,66 +262,22 @@ class Launchd(HubTestCase):
     def test_uninstall_without_a_plist_is_fine(self):
         self.assertEqual(self.run_capture(ferryd.uninstall).strip(), "uninstalled")
 
-    def test_status_without_agent_or_socket(self):
-        out = self.run_capture(ferryd.status)
-        self.assertIn("agent: not loaded", out)
-        self.assertIn("phone app: unknown (agent not answering)", out)
-        self.assertNotIn("--- log ---", out)
-
-    def test_status_reports_state_line_and_phone(self):
-        self.set_state("launchctl_print_com.anurag.ferry", "com.anurag.ferry = {\n\tpid = 5\n\tstate = running\n}\n")
-        self.set_state("adb_devices", "List of devices attached\nPIXEL\tdevice\n")
-        ferryd.serve_control(StubLink(model="Pixel 7 Pro"))
-        out = self.run_capture(ferryd.status)
-        self.assertIn("agent: state = running", out)
-        self.assertIn("phone app: connected Pixel 7 Pro", out)
-        self.assertIn("PIXEL\tdevice", out)
-
-    def test_status_shows_only_the_last_ten_log_lines(self):
-        ferryd.LOG.write_text("\n".join(f"line {i}" for i in range(30)) + "\n")
-        out = self.run_capture(ferryd.status)
-        self.assertIn("--- log ---", out)
-        self.assertIn("line 29", out)
-        self.assertIn("line 20", out)
-        self.assertNotIn("line 19", out)
-
-    def test_status_survives_a_binary_log(self):
-        ferryd.LOG.write_bytes(b"ok\n\xff\xfe broken\n")
-        out = self.run_capture(ferryd.status)
-        self.assertIn("broken", out)
-
-
 class Main(HubTestCase):
     def test_no_arguments_runs_the_hub(self):
         with mock.patch.object(ferryd, "serve") as serve:
             ferryd.main([])
         serve.assert_called_once_with()
 
-    def test_install_uninstall_status_dispatch(self):
-        for cmd in ("install", "uninstall", "status"):
+    def test_install_uninstall_dispatch(self):
+        for cmd in ("install", "uninstall"):
             with self.subTest(cmd=cmd), mock.patch.object(ferryd, cmd) as fn:
                 ferryd.main([cmd])
             fn.assert_called_once_with()
 
     def test_extra_arguments_are_ignored(self):
-        with mock.patch.object(ferryd, "status") as fn:
-            ferryd.main(["status", "--verbose"])
+        with mock.patch.object(ferryd, "uninstall") as fn:
+            ferryd.main(["uninstall", "--verbose"])
         fn.assert_called_once_with()
-
-    def test_adb_connect_prints_the_serial_and_logs_to_stderr(self):
-        out = io.StringIO()
-        with mock.patch.object(ferryd, "ensure_connected", return_value="SER1"), contextlib.redirect_stdout(out):
-            ferryd.main(["adb-connect"])
-            self.assertIs(ferryd.LOG_STREAM, sys.stderr)
-        self.assertEqual(out.getvalue(), "SER1\n")
-
-    def test_adb_connect_without_phone_exits_1_and_prints_nothing(self):
-        out = io.StringIO()
-        with mock.patch.object(ferryd, "ensure_connected", return_value=None), contextlib.redirect_stdout(out):
-            with self.assertRaises(SystemExit) as cm:
-                ferryd.main(["adb-connect"])
-        self.assertEqual(cm.exception.code, 1)
-        self.assertEqual(out.getvalue(), "")
 
     def test_unknown_command_prints_the_module_docstring(self):
         for argv in (["help"], ["--help"], ["bogus"], ["INSTALL"]):
@@ -298,7 +286,7 @@ class Main(HubTestCase):
                 with contextlib.redirect_stdout(out):
                     ferryd.main(argv)
                 self.assertTrue(out.getvalue().startswith("ferryd: the Mac side of Ferry"))
-                self.assertIn("ferryd adb-connect", out.getvalue())
+                self.assertIn("ferryd uninstall", out.getvalue())
 
     def test_empty_string_argument_runs_the_hub(self):
         with mock.patch.object(ferryd, "serve") as serve:

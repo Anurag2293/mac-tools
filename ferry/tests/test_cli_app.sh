@@ -1,10 +1,10 @@
 #!/bin/bash
-# `ferry app build` and `ferry app install` against fake Android build tools and a fake adb.
+# `ferry app build`, `ferry app update` and `ferry app install` against fake Android build tools and a fake adb.
 source "$(dirname "$0")/lib.sh"
 
 count_calls() { calls_matching "$1" | wc -l | tr -d ' '; }
 one_device() { printf 'List of devices attached\nPIXEL123\tdevice\n' > "$S/adb_devices"; }
-tailnet() { printf 'lo0: flags=8049<UP>\n\tinet 127.0.0.1 netmask 0xff000000\nutun4: flags=8051<UP>\n\tinet %s --> %s netmask 0xffffffff\n' "$1" "$1" > "$S/ifconfig"; }
+relay_url() { echo "$1" > "$HOMEDIR/.config/ferry/relay_url"; }
 file_mode() { stat -f '%Lp' "$1"; }
 
 # --- app build -----------------------------------------------------------------------------------
@@ -81,17 +81,30 @@ test_build_hides_javac_notes_but_not_errors() {
   assert_not_contains "$OUT$ERR" "Note:" "javac notes filtered"
 }
 
+# --- app update ----------------------------------------------------------------------------------
+
+test_update_hands_the_build_to_the_hub() {
+  start_ctl_hub real-ok || return
+  ferry app update
+  assert_rc 0 "update"
+  assert_eq "update 77: sent 77" "$OUT" "what the hub did"
+  assert_file "$HOMEDIR/.config/ferry/outbox/ferry.apk" "apk for the hub"
+  assert_eq "77" "$(cat "$HOMEDIR/.config/ferry/outbox/version")" "version code"
+  assert_eq "0" "$(count_calls '^adb ')" "no adb"
+}
+
 # --- app install ---------------------------------------------------------------------------------
 
+# The app turns its service on only while capturing, so install must never leave it in the list.
 installed_a11y() { sed -n 's/^adb .*settings put secure enabled_accessibility_services \(.*\)/\1/p' "$LOG"; }
 
 test_install_sets_the_phone_up_end_to_end() {
   one_device
-  tailnet 100.101.102.103
+  relay_url wss://relay.test
   ferry app install
   assert_rc 0 "install"
   assert_contains "$OUT" "installed 1.2345" "version read back (CR stripped)"
-  assert_contains "$OUT" "configured for 100.101.102.103:47821." "host and port"
+  assert_contains "$OUT" "configured for wss://relay.test." "relay"
   local c; c="$(calls)"
   assert_contains "$c" "adb -s PIXEL123 install -r $FDIR/.build/ferry.apk" "install"
   assert_contains "$c" "shell pm grant com.anurag.ferry android.permission.READ_LOGS" "READ_LOGS"
@@ -99,63 +112,42 @@ test_install_sets_the_phone_up_end_to_end() {
   assert_contains "$c" "shell appops set com.anurag.ferry SYSTEM_ALERT_WINDOW allow" "overlay"
   assert_contains "$c" "shell dumpsys deviceidle whitelist +com.anurag.ferry" "doze whitelist"
   assert_contains "$c" "shell cmd netpolicy add restrict-background-whitelist 10234" "data saver whitelist with the app uid"
-  assert_contains "$c" "shell settings put secure accessibility_enabled 1" "accessibility on"
+  assert_contains "$c" "shell pm grant com.anurag.ferry android.permission.WRITE_SECURE_SETTINGS" "may toggle its screenshot service"
+  assert_contains "$c" "shell appops set com.anurag.ferry REQUEST_INSTALL_PACKAGES allow" "may install apps"
   assert_contains "$c" "shell cmd statusbar add-tile com.anurag.ferry/.ClipTile" "tile"
   assert_contains "$c" "shell am start -n com.anurag.ferry/.MainActivity" "app started"
 }
 
-test_install_hands_the_token_and_address_to_the_app() {
+test_install_hands_the_token_and_relay_to_the_app() {
   one_device
-  tailnet 100.64.0.7
+  relay_url wss://relay.test
   ferry app install
   local tok; tok="$(cat "$HOMEDIR/.config/ferry/token")"
   [[ "$tok" =~ ^[0-9a-f]{64}$ ]] || fail "token [$tok] is not 64 hex characters"
   assert_eq "600" "$(file_mode "$HOMEDIR/.config/ferry/token")" "token mode"
-  assert_contains "$(calls)" "am broadcast -a com.anurag.ferry.CONFIGURE -n com.anurag.ferry/.ConfigReceiver --es host 100.64.0.7 --ei port 47821 --es token $tok" "broadcast"
+  assert_contains "$(calls)" "am broadcast -a com.anurag.ferry.CONFIGURE -n com.anurag.ferry/.ConfigReceiver --es relay wss://relay.test --es token $tok" "broadcast"
 }
 
 test_install_reuses_the_existing_token() {
   one_device
-  tailnet 100.64.0.7
+  relay_url wss://relay.test
   printf 'abc123\n' > "$HOMEDIR/.config/ferry/token"
   ferry app install
   assert_eq "abc123" "$(cat "$HOMEDIR/.config/ferry/token" | tr -d '\n')" "token kept"
   assert_contains "$(calls)" "--es token abc123" "existing token sent without the newline"
 }
 
-test_install_picks_the_first_tailnet_address_only() {
-  one_device
-  printf '\tinet 10.0.0.5 netmask 0xff\n\tinet 100.63.255.255 netmask 0xff\n\tinet 100.128.0.1 netmask 0xff\n\tinet 100.127.255.254 netmask 0xff\n\tinet 100.80.1.1 netmask 0xff\n' > "$S/ifconfig"
-  ferry app install
-  assert_contains "$OUT" "configured for 100.127.255.254:47821" "first address inside 100.64.0.0/10"
-}
-
-test_install_tailnet_range_edges() {
-  local ip
-  for ip in 100.64.0.0 100.65.1.1 100.99.9.9 100.100.0.1 100.119.1.1 100.120.0.1 100.127.0.1; do
-    printf '\tinet %s netmask 0xff\n' "$ip" > "$S/ifconfig"
-    one_device
-    ferry app install
-    assert_contains "$OUT" "configured for $ip:47821" "accepts $ip"
-  done
-  for ip in 100.63.0.1 100.128.0.1 101.64.0.1 100.200.1.1 99.64.0.1; do
-    printf '\tinet %s netmask 0xff\n' "$ip" > "$S/ifconfig"
-    ferry app install
-    assert_rc 1 "rejects $ip"
-  done
-}
-
-test_install_without_tailscale_address_fails_after_app_is_installed() {
+test_install_without_a_relay_fails_after_app_is_installed() {
   one_device
   ferry app install
   assert_rc 1 "install"
-  assert_contains "$ERR" "no Tailscale IP on this Mac" "message"
+  assert_contains "$ERR" "no relay yet: ferry relay deploy" "message"
   assert_eq "0" "$(count_calls 'am broadcast')" "no half configuration sent"
 }
 
 test_install_removes_the_old_phonelink_app_once() {
   one_device
-  tailnet 100.64.0.7
+  relay_url wss://relay.test
   touch "$S/old_pkg"
   ferry app install
   assert_contains "$OUT" "removed the old PhoneLink app" "migration message"
@@ -164,7 +156,7 @@ test_install_removes_the_old_phonelink_app_once() {
 
 test_install_leaves_phone_alone_when_old_app_is_absent() {
   one_device
-  tailnet 100.64.0.7
+  relay_url wss://relay.test
   ferry app install
   assert_not_contains "$OUT" "PhoneLink" "no migration message"
   assert_eq "0" "$(count_calls 'pm uninstall')" "nothing uninstalled"
@@ -172,17 +164,17 @@ test_install_leaves_phone_alone_when_old_app_is_absent() {
 
 test_install_accessibility_list_cases() {
   one_device
-  tailnet 100.64.0.7
+  relay_url wss://relay.test
   local svc="com.anurag.ferry/com.anurag.ferry.ShotService" old="com.anurag.phonelink/com.anurag.phonelink.ShotService"
   local cases=(
-    "null|$svc"
-    "|$svc"
-    "other.app/Svc|other.app/Svc:$svc"
-    "$old|$svc"
-    "$old:other.app/Svc|other.app/Svc:$svc"
-    "other.app/Svc:$svc|other.app/Svc:$svc"
-    "$svc|$svc"
-    "a/A:$old:b/B:$svc:c/C|a/A:b/B:c/C:$svc"
+    "null|"
+    "|"
+    "other.app/Svc|other.app/Svc"
+    "$old|"
+    "$old:other.app/Svc|other.app/Svc"
+    "other.app/Svc:$svc|other.app/Svc"
+    "$svc|"
+    "a/A:$old:b/B:$svc:c/C|a/A:b/B:c/C"
   )
   local c in want
   for c in "${cases[@]}"; do
@@ -190,13 +182,13 @@ test_install_accessibility_list_cases() {
     : > "$LOG"
     printf '%s\n' "$in" > "$S/a11y"
     ferry app install
-    assert_eq "$want" "$(installed_a11y)" "accessibility list for [$in]"
+    assert_eq "'$want'" "$(installed_a11y)" "accessibility list for [$in]"
   done
 }
 
 test_install_stops_before_changing_the_phone_when_install_fails() {
   one_device
-  tailnet 100.64.0.7
+  relay_url wss://relay.test
   echo "Failure [INSTALL_FAILED_UPDATE_INCOMPATIBLE]" > "$S/adb_fail_install"
   ferry app install
   assert_rc 1 "install"

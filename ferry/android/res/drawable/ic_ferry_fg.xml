@@ -1,9 +1,11 @@
 <?xml version="1.0" encoding="utf-8"?>
+<!-- The paper boat: bright folds and shaded folds. -->
 <vector xmlns:android="http://schemas.android.com/apk/res/android"
     android:width="108dp" android:height="108dp" android:viewportWidth="108" android:viewportHeight="108">
-    <path android:fillColor="#FFFFFFFF" android:pathData="M37,33.5 h27 v-3.5 l9,6 l-9,6 v-3.5 h-27 z" />
-    <path android:fillColor="#FFFFFFFF" android:pathData="M71,44.5 h-27 v-3.5 l-9,6 l9,6 v-3.5 h27 z" />
-    <path android:fillColor="#FFFFFFFF" android:pathData="M31,55 h46 l-6,11 q-1,2 -3,2 h-28 q-2,0 -3,-2 z" />
-    <path android:strokeColor="#CCFFFFFF" android:strokeWidth="3.5" android:strokeLineCap="round" android:fillColor="#00000000"
-        android:pathData="M30,76 q6,-4 12,0 t12,0 t12,0 t12,0" />
+    <group android:pivotX="54" android:pivotY="53" android:scaleX="0.86" android:scaleY="0.86" android:translateY="1">
+        <path android:fillColor="#FFC44B30" android:pathData="M54,28 L73,55 H54 Z" />
+        <path android:fillColor="#FFFF7A59" android:pathData="M54,28 V55 H35 Z" />
+        <path android:fillColor="#FFC44B30" android:pathData="M22,58 H54 L36,76 Z" />
+        <path android:fillColor="#FFFF7A59" android:pathData="M54,58 H86 L72,76 H36 Z" />
+    </group>
 </vector>

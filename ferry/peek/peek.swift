@@ -1,5 +1,5 @@
 // ferry-peek: show a macOS-style floating thumbnail in the bottom-right corner whenever a new
-// phone screenshot lands in the Syncthing-mirrored folder (~/Pictures/PhoneScreenshots).
+// phone screenshot lands in the folder Ferry fills (~/Pictures/PhoneScreenshots).
 //
 //   ferry-peek               watch the folder (what the launchd agent runs)
 //   ferry-peek --show FILE [--reveal]
@@ -348,7 +348,7 @@ final class Watcher {
 
 let toastWidth: CGFloat = 344
 let toastSeconds: TimeInterval = Double(env["FERRY_PEEK_TEXT_SECONDS"] ?? "") ?? 5
-let ferryGreen = NSColor(srgbRed: 0x19 / 255.0, green: 0xB3 / 255.0, blue: 0x94 / 255.0, alpha: 1)
+let ferryCoral = NSColor(srgbRed: 0xFF / 255.0, green: 0x7A / 255.0, blue: 0x59 / 255.0, alpha: 1)
 
 // Background (non-frontmost) apps can't change the cursor unless their window-server connection
 // has this private property; window managers and annotation tools use the same switch.
@@ -396,7 +396,7 @@ final class ToastView: NSView {
             let lines = text.split(separator: "\n", omittingEmptySubsequences: true)
                 .map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
             body.stringValue = lines.joined(separator: "\n")
-            body.textColor = link != nil ? ferryGreen : .labelColor
+            body.textColor = link != nil ? .linkColor : .labelColor
         }
         body.preferredMaxLayoutWidth = textW
         let bodyH = min(ceil(body.sizeThatFits(NSSize(width: textW, height: 400)).height), 4 * 17 + 2)
@@ -432,19 +432,19 @@ final class ToastView: NSView {
         fx.autoresizingMask = [.width, .height]
         addSubview(fx)
 
-        // App-icon-like badge: Ferry green rounded square with a clipboard glyph.
+        // App-icon-like badge: ink rounded square with a coral clipboard glyph.
         let badge = NSView(frame: NSRect(x: pad, y: height - pad - iconSide, width: iconSide, height: iconSide))
         badge.wantsLayer = true
         badge.layer?.cornerRadius = 8
         let g = CAGradientLayer()
         g.frame = badge.bounds
-        g.colors = [NSColor(srgbRed: 0x14 / 255.0, green: 0xA3 / 255.0, blue: 0x7F / 255.0, alpha: 1).cgColor,
-                    NSColor(srgbRed: 0x0B / 255.0, green: 0x4A / 255.0, blue: 0x4C / 255.0, alpha: 1).cgColor]
+        g.colors = [NSColor(srgbRed: 0x2A / 255.0, green: 0x2F / 255.0, blue: 0x38 / 255.0, alpha: 1).cgColor,
+                    NSColor(srgbRed: 0x10 / 255.0, green: 0x12 / 255.0, blue: 0x16 / 255.0, alpha: 1).cgColor]
         g.cornerRadius = 8
         badge.layer?.addSublayer(g)
         let glyph = NSImageView(frame: badge.bounds.insetBy(dx: 7, dy: 7))
         glyph.image = NSImage(systemSymbolName: sensitive ? "lock.fill" : "doc.on.clipboard.fill", accessibilityDescription: nil)?
-            .withSymbolConfiguration(.init(pointSize: 15, weight: .semibold).applying(.init(paletteColors: [.white])))
+            .withSymbolConfiguration(.init(pointSize: 15, weight: .semibold).applying(.init(paletteColors: [ferryCoral])))
         glyph.imageScaling = .scaleProportionallyDown
         badge.addSubview(glyph)
         addSubview(badge)
