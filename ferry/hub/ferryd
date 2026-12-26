@@ -196,11 +196,15 @@ class State:
 
 
 def link_token():
-    if not TOKEN_FILE.exists():
+    token = TOKEN_FILE.read_text().strip() if TOKEN_FILE.exists() else ""
+    if not token:
         LINK_DIR.mkdir(parents=True, exist_ok=True)
-        TOKEN_FILE.write_text(uuid.uuid4().hex + uuid.uuid4().hex + "\n")
+        token = uuid.uuid4().hex + uuid.uuid4().hex
+        fd = os.open(TOKEN_FILE, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w") as f:
+            f.write(token + "\n")
         TOKEN_FILE.chmod(0o600)
-    return TOKEN_FILE.read_text().strip()
+    return token
 
 
 def safe_name(name):
@@ -574,8 +578,8 @@ def uninstall():
     print("uninstalled")
 
 
-if __name__ == "__main__":
-    cmd = sys.argv[1] if len(sys.argv) > 1 else ""
+def main(argv):
+    cmd = argv[0] if argv else ""
     if cmd == "":
         serve()
     elif cmd == "install":
@@ -584,3 +588,7 @@ if __name__ == "__main__":
         uninstall()
     else:
         print(__doc__.strip())
+
+
+if __name__ == "__main__":
+    main(sys.argv[1:])

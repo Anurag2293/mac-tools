@@ -135,6 +135,20 @@ class RelayTest(unittest.TestCase):
         self.assertTrue(until(lambda: p2.frames))
         self.assertEqual(p.frames, [])
 
+    def test_a_message_that_breaks_dispatch_reconnects(self):
+        m, p = self.pair()
+        good = m.link.dispatch
+
+        def dispatch(h, d):
+            if h["text"] == "bad":
+                raise TypeError("bad message")
+            good(h, d)
+        m.link.dispatch = dispatch
+        p.link.send({"t": "clip", "text": "bad"})
+        self.assertTrue(until(lambda: m.ups >= 2 and p.ups >= 2 and m.link.ready and p.link.ready), m.logs)
+        p.link.send({"t": "clip", "text": "good"})
+        self.assertTrue(until(lambda: [h["text"] for h, _ in m.frames] == ["good"]))
+
     def test_peer_leaving_is_noticed(self):
         m, p = self.pair()
         p.stop()

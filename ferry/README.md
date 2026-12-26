@@ -102,9 +102,8 @@ ferry logs app      # follow the app's logcat (needs adb)
 ```
 
 After editing the hub or peek, run `ferry setup`; the app, `ferry app update` (or `ferry app install`
-over adb if it needs a new permission); the relay, `ferry relay deploy`. `relay/test/test.sh` tests
-the relay and both ends locally, and `~/.config/ferry/venv/bin/python hub/test/test_apps.py` the Mac's side of `ferry install` and
-`ferry apps`.
+over adb if it needs a new permission); the relay, `ferry relay deploy`. `./test.sh` runs all
+tests (see Tests).
 
 ## Gotchas
 
@@ -132,3 +131,26 @@ the relay and both ends locally, and `~/.config/ferry/venv/bin/python hub/test/t
   address is in `~/.config/ferry/phone_host`). Only `ferry app install` needs adb.
 
 Tested on a Pixel 7 Pro with Android 17 and macOS 26.
+
+## Tests
+
+```sh
+ferry/test.sh
+```
+
+One command runs everything and exits non-zero on any failure; it prints passed, failed and skipped
+per group and in total. Nothing needs the phone, the Android SDK, a running hub or the deployed relay:
+
+- `tests/test_cli_*.sh`: the `ferry` script in a sandbox with fake adb, launchctl, osascript, swiftc
+  and the SDK tools first on PATH, a temporary HOME, and a fake control-socket hub.
+- `tests/test_hub_*.py`: `hub/ferryd` imported under `unittest` (stdlib only) with a temporary
+  config directory and a pretend relay; never `~/.config/ferry`.
+- `tests/run_java.sh`: `Frame` and `LogLine` compiled with a stand-in `org.json` on a plain JDK.
+  Skipped with a message when `javac` or `java` is missing.
+- `hub/test/test_apps.py`: the Mac's side of `ferry install` and `ferry apps`. Uses the venv from
+  `ferry setup`; skipped without it.
+- `relay/test/test.sh`: the relay Worker under `wrangler dev` with both ends, Python and Java. Also
+  needs `npm ci` in `relay/`; skipped without it.
+
+Not covered: `peek/peek.swift` (AppKit views, no separable logic), the Android classes that need
+the Android SDK (`Prefs`, services, activities), the real hub under launchd, adb and the phone.

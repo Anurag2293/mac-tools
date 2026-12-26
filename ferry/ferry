@@ -56,6 +56,8 @@ die() { echo "ferry: $*" >&2; exit 1; }
 copy_to_clipboard() {
   local f="$1" cls="«class PNGf»"
   [[ "$f" == *.jpg || "$f" == *.jpeg ]] && cls="JPEG picture"
+  f="${f//\\/\\\\}"
+  f="${f//\"/\\\"}"
   osascript -e "set the clipboard to (read (POSIX file \"$f\") as $cls)" >/dev/null 2>&1 || true
 }
 
@@ -81,7 +83,12 @@ if not line.startswith("ok"):
     print(line.removeprefix("err "), file=sys.stderr)
     sys.exit(1)
 if cmd == "shot":
-    open(sys.argv[3], "wb").write(f.read(int(line.split()[1])))
+    size = int(line.split()[1])
+    data = f.read(size)
+    if len(data) != size:
+        print("hub closed the connection mid-screenshot", file=sys.stderr)
+        sys.exit(1)
+    open(sys.argv[3], "wb").write(data)
 elif line.removeprefix("ok").strip():
     print(line.removeprefix("ok").strip())
 PY
@@ -342,7 +349,7 @@ cmd_adb() {
       usb="$(adb devices | awk 'NR>1 && $2=="device" && $1 !~ /:/ {print $1; exit}')"
       [[ -n "$usb" ]] || die "no USB phone found. Plug it in, unlock it, and allow USB debugging."
       adb -s "$usb" tcpip 5555; sleep 2
-      addr="$(hotspot_addr)"; [[ -n "$addr" ]] || die "no default gateway; is the Mac on the phone's hotspot?"
+      addr="$(hotspot_addr || true)"; [[ -n "$addr" ]] || die "no default gateway; is the Mac on the phone's hotspot?"
       adb connect "$addr"; mkdir -p "$CONF"; echo "$addr" > "$CONF/adb_addr"
       echo "You can unplug the cable now." ;;
     status) adb devices -l; echo "mDNS:"; adb mdns services 2>/dev/null | sed 1d || true ;;

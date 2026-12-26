@@ -1,0 +1,8 @@
+#!/bin/bash
+[ -n "${FERRY_TEST_LOG:-}" ] || { echo "fake ferryd run outside the test sandbox" >&2; exit 99; }
+echo "ferryd $*" >> "$FERRY_TEST_LOG"
+case "${1:-}" in
+  install) echo "installed" ;;
+  uninstall) echo "uninstalled" ;;
+esac
+exit 0
