@@ -8,6 +8,7 @@ its own README and install steps.
 | [ferry](ferry/) | Clipboard, files and screenshots between the Mac and an Android phone, on any network |
 | [lens](lens/) | Translate everything on screen in place (Japanese to English), Google Translate over on-device OCR |
 | [mac-use](mac-use/) | Local computer use for agents: MCP server and CLI for native Mac apps |
+| [t3code-fork](t3code-fork/) | TickTick and pull request patches in the T3 Code desktop UI, built for the installed nightly |
 
 ## Conventions
 

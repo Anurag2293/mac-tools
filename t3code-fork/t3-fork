@@ -1,0 +1,237 @@
+#!/bin/bash
+# Build the T3 Code web UI patches kept on RRJP104 for the nightly installed on this Mac and publish
+# them to ~/.t3/fork/frontend, which the app loads through View -> Use Custom Frontend. See README.md.
+#
+#   t3-fork setup           install the command and the two launchd agents
+#   t3-fork run [--force]   rebuild and publish for the installed version when needed
+#   t3-fork status          installed version, published frontend, TickTick service, last result
+set -euo pipefail
+
+DIR="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)"
+HOST=${T3_FORK_HOST:-rrjp104}
+HOST_REPO=Code/t3code
+BRANCH=fork/desktop
+PATCHES=refs/remotes/$HOST/$BRANCH
+UPSTREAM=https://github.com/pingdotgg/t3code
+APP=${T3_FORK_APP:-/Applications/T3 Code (Nightly).app}
+STATE=${T3_FORK_STATE:-$HOME/.t3/fork}
+REPO=$STATE/t3code
+FRONTEND=$STATE/frontend
+SETTINGS=$HOME/.t3/userdata/desktop-settings.json
+TOKEN=$HOME/.config/t3-ticktick/token
+AGENTS=$HOME/Library/LaunchAgents
+LOGS=$HOME/Library/Logs
+PRUNE_MINUTES=$((2 * 24 * 60))
+# Strings only the patches put in the bundle.
+PATCH_MARKERS=("thread-details-tickets-heading" "thread-details-pull-requests-heading" "thread-details-ticktick-heading" "http://127.0.0.1:47143")
+
+export GIT_SSH_COMMAND="ssh -o BatchMode=yes -o ConnectTimeout=10"
+
+mkdir -p "$STATE/logs"
+LOG=$STATE/logs/$(date +%Y%m%d).log
+
+log() { printf '[%s] %s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$*" | tee -a "$LOG" >&2; }
+die() { log "FAILED: $*"; echo "failed: $*" >"$STATE/last-result"; exit 1; }
+# Like die, and keeps later runs off this tag until the patches move or 3 hours pass.
+build_failed() { echo "$tip" >"$STATE/failed.$tag"; die "$* Nothing published. Log: $LOG"; }
+step() {
+  local name=$1
+  shift
+  log "-- $name"
+  ("$@") >>"$LOG" 2>&1 </dev/null || build_failed "$name failed on $tag."
+}
+# No hooks or signing: the rebase only makes throwaway commits.
+repo_git() { git -C "$REPO" -c core.hooksPath=/dev/null -c commit.gpgsign=false "$@"; }
+saved() { cat "$STATE/$1" 2>/dev/null || true; }
+installed_version() { /usr/libexec/PlistBuddy -c "Print CFBundleShortVersionString" "$APP/Contents/Info.plist"; }
+patch_base() { repo_git describe --tags --abbrev=0 --match 'v*-nightly.*' "$PATCHES"; }
+age() { echo $(($(date +%s) - $(stat -f %m "$1"))); }
+
+fetch_patches() {
+  if [[ ! -d $REPO ]]; then
+    log "cloning $UPSTREAM"
+    git clone -q --filter=blob:none --no-checkout "$UPSTREAM" "$REPO" >>"$LOG" 2>&1 || die "cannot clone $UPSTREAM"
+  fi
+  # Asleep or off the tailnet: go on with the patches fetched last.
+  if ! repo_git fetch -q --no-tags "$HOST:$HOST_REPO" "+refs/heads/$BRANCH:$PATCHES" >>"$LOG" 2>&1; then
+    log "cannot reach $HOST; using the patches fetched last"
+  fi
+  repo_git rev-parse -q --verify "$PATCHES" >/dev/null || die "no patches fetched from $HOST yet"
+}
+
+build_env() {
+  local node
+  node=$(ls -d "$HOME"/.nvm/versions/node/v26.* 2>/dev/null | sort -V | tail -1)
+  [[ -n $node ]] || { echo "Node 26 is missing: nvm install 26"; return 1; }
+  # Node 26 has no corepack, and Vite+ runs `pnpm` from PATH.
+  env PATH="$node/bin:$STATE/pnpm/node_modules/.bin:$REPO/node_modules/.bin:$PATH" \
+    CI=1 T3CODE_TELEMETRY_CHANNEL=dev nice -n 10 "$@"
+}
+install_pnpm() {
+  local want
+  want=$(sed -nE 's/.*"packageManager": "pnpm@([0-9.]+).*/\1/p' "$REPO/package.json")
+  [[ -n $want ]] || { echo "no pnpm version in package.json"; return 1; }
+  [[ $(cd "$STATE" && build_env "$STATE/pnpm/node_modules/.bin/pnpm" --version 2>/dev/null) == "$want" ]] ||
+    build_env npm install --silent --no-audit --no-fund --prefix "$STATE/pnpm" "pnpm@$want"
+}
+# Only what the web UI needs; the whole monorepo is 5 GB.
+install_deps() { cd "$REPO" && build_env pnpm install --frozen-lockfile \
+  --filter @t3tools/monorepo --filter "@t3tools/web..." --filter "@t3tools/scripts..."; }
+# The UI compares APP_VERSION with the server's; without it a rebased tree reports another one.
+build_web_ui() { cd "$REPO/apps/web" && export APP_VERSION=$version && build_env vp build; }
+
+checkout_patched() {
+  local base conflicts
+  # All tags: the patches may sit on a nightly this clone has not seen, and the rebase needs it.
+  repo_git fetch -q --tags origin "refs/tags/$tag:refs/tags/$tag" >>"$LOG" 2>&1 || die "cannot fetch tag $tag"
+  base=$(patch_base) || die "cannot find the nightly tag under $BRANCH"
+  repo_git rebase --abort >/dev/null 2>&1 || true
+  repo_git checkout -q --force --detach "$tip" >>"$LOG" 2>&1 || die "cannot check out the patches"
+  repo_git clean -qfdx -e node_modules
+  if [[ $base != "$tag" ]] && ! repo_git rebase -q --onto "$tag" "$base" >>"$LOG" 2>&1; then
+    conflicts=$(repo_git diff --name-only --diff-filter=U | tr '\n' ' ')
+    repo_git rebase --abort >/dev/null 2>&1 || true
+    build_failed "the patches (on $base) conflict with $tag in: ${conflicts:-unknown files}."
+  fi
+  cp "$REPO/.env.example" "$REPO/.env"
+}
+
+verify_build() {
+  [[ -f $dist/index.html ]] || build_failed "the web build produced no index.html."
+  local m
+  for m in "$version" "${PATCH_MARKERS[@]}"; do
+    grep -rqsF --include='*.js' -- "$m" "$dist" || build_failed "'$m' is not in the web build."
+  done
+}
+
+# Assets first, index.html last by rename: the app reloads when index.html changes, and loads
+# the bundled UI for the whole session if it starts while index.html is missing. Old assets stay
+# for open pop-out windows; prune_frontend removes them later.
+publish_frontend() {
+  if [[ -L $FRONTEND ]]; then die "$FRONTEND is a symlink; the app needs a real directory"; fi
+  mkdir -p "$FRONTEND"
+  rsync -a --exclude=/index.html "$dist/" "$FRONTEND/"
+  cp "$dist/index.html" "$FRONTEND/.index.html.tmp"
+  mv -f "$FRONTEND/.index.html.tmp" "$FRONTEND/index.html"
+
+  (cd "$dist" && find . -type f | LC_ALL=C sort) >"$STATE/frontend.files.new"
+  if [[ -f $STATE/frontend.files ]]; then
+    # Stamp files leaving the build so their age counts from now.
+    LC_ALL=C comm -23 "$STATE/frontend.files" "$STATE/frontend.files.new" | while IFS= read -r f; do
+      if [[ -f $FRONTEND/$f ]]; then touch "$FRONTEND/$f"; fi
+    done
+  fi
+  mv -f "$STATE/frontend.files.new" "$STATE/frontend.files"
+  echo "$version" >"$STATE/frontend.version"
+  echo "$tip" >"$STATE/frontend.tip"
+  echo "published: $version" >"$STATE/last-result"
+  rm -f "${STATE:?}"/failed.v*
+  log "published the patched UI for $version"
+}
+
+prune_frontend() {
+  [[ -d $FRONTEND && -s $STATE/frontend.files ]] || return 0
+  (cd "$FRONTEND" && find . -type f ! -name index.html ! -name '.*' -mmin +$PRUNE_MINUTES | LC_ALL=C sort) |
+    LC_ALL=C comm -23 - "$STATE/frontend.files" | while IFS= read -r f; do rm -f "${FRONTEND:?}/${f:?}"; done
+}
+
+cmd_run() {
+  local force=0
+  if [[ ${1:-} == --force ]]; then force=1; fi
+  exec 9>"$STATE/lock"
+  /usr/bin/lockf -s -t 0 9 || { log "another run is in progress"; exit 0; }
+  prune_frontend
+
+  # The updater swaps the whole bundle; wait for it to settle.
+  [[ -f $APP/Contents/Info.plist ]] || exit 0
+  [[ $force -eq 1 || $(age "$APP/Contents/Info.plist") -gt 60 ]] || exit 0
+  version=$(installed_version)
+  [[ $version =~ ^[0-9]+\.[0-9]+\.[0-9]+-nightly\.[0-9]{8}\.[0-9]+$ ]] || die "unexpected app version '$version'"
+  tag=v$version
+  fetch_patches
+  tip=$(repo_git rev-parse "$PATCHES")
+  if [[ $force -eq 0 ]]; then
+    if [[ $version == "$(saved frontend.version)" && $tip == "$(saved frontend.tip)" ]]; then exit 0; fi
+    if [[ $(saved "failed.$tag") == "$tip" && $(age "$STATE/failed.$tag") -lt 10800 ]]; then exit 0; fi
+  fi
+
+  log "building the patched UI for $version"
+  checkout_patched
+  step "pnpm" install_pnpm
+  step "install deps" install_deps
+  step "build web" build_web_ui
+  dist=$REPO/apps/web/dist
+  verify_build
+  publish_frontend
+}
+
+launchd_load() {  # label
+  launchctl bootout "gui/$(id -u)/$1" 2>/dev/null || true
+  for _ in 1 2 3 4 5 6 7 8 9 10; do
+    launchctl bootstrap "gui/$(id -u)" "$AGENTS/$1.plist" 2>/dev/null && { echo "agent: $1"; return 0; }
+    sleep 0.5
+  done
+  echo "t3-fork: launchctl bootstrap failed for $1" >&2
+  return 1
+}
+
+agent() {  # label, extra plist lines, program arguments...
+  local label=$1 extra=$2 arg
+  shift 2
+  {
+    cat <<EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>$label</string>
+  <key>ProgramArguments</key>
+  <array>
+EOF
+    for arg in "$@"; do echo "    <string>$arg</string>"; done
+    cat <<EOF
+  </array>
+  <key>RunAtLoad</key><true/>
+  $extra
+  <key>StandardOutPath</key><string>$LOGS/${label#com.anurag.}.log</string>
+  <key>StandardErrorPath</key><string>$LOGS/${label#com.anurag.}.log</string>
+</dict>
+</plist>
+EOF
+  } >"$AGENTS/$label.plist"
+  plutil -lint -s "$AGENTS/$label.plist"
+  launchd_load "$label"
+}
+
+cmd_setup() {
+  mkdir -p "$HOME/.local/bin" "$AGENTS"
+  ln -sfn "$DIR/t3-fork" "$HOME/.local/bin/t3-fork"
+  local keep='<key>KeepAlive</key><true/><key>ThrottleInterval</key><integer>30</integer><key>ProcessType</key><string>Background</string>'
+  agent com.anurag.t3-ticktick "$keep" /usr/bin/python3 -u "$DIR/ticktick/ticktick.py"
+  # Not ProcessType Background: that keeps the build on the slow cores for minutes.
+  agent com.anurag.t3-fork '<key>StartInterval</key><integer>600</integer>' "$DIR/t3-fork" run
+  [[ -s $TOKEN ]] || echo "TickTick needs an API token in $TOKEN (see README.md)"
+  echo "In T3 Code: View -> Use Custom Frontend..., enter $FRONTEND, then Trust and Use."
+}
+
+up() { if curl -sf -m 5 -o /dev/null "$1"; then echo up; else echo DOWN; fi; }
+
+cmd_status() {
+  local installed published setting
+  installed=$(installed_version)
+  published=$(saved frontend.version)
+  setting=$(plutil -extract customFrontend.directory raw -o - "$SETTINGS" 2>/dev/null) || setting=
+  echo "installed: $installed"
+  echo "patches:   $BRANCH $(repo_git rev-parse --short "$PATCHES" 2>/dev/null) on $(patch_base 2>/dev/null)"
+  echo "frontend:  ${published:-none}$([[ $published == "$installed" ]] || echo " (installed is $installed)")"
+  echo "app loads: ${setting:-the bundled UI}$([[ $setting == "$FRONTEND" ]] || echo "  <- not $FRONTEND")"
+  echo "ticktick:  $(up http://127.0.0.1:47143/health)$([[ -s $TOKEN ]] || echo ", no token")"
+  echo "last:      $(saved last-result)"
+}
+
+case ${1:-} in
+  setup) cmd_setup ;;
+  run) shift; cmd_run "$@" ;;
+  status) cmd_status ;;
+  *) sed -n '5,7p' "$0"; exit 2 ;;
+esac
