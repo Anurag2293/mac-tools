@@ -46,6 +46,8 @@ android/         the Ferry app (com.anurag.ferry), plain Java, built without Gra
   `hub/requirements.txt`. It serves a control socket (`~/.config/ferry/ctl.sock`) for the CLI.
 - **Features.** The app's home page is one switch each for Clipboard, Screenshots, Files (the entry in
   the share sheet), Live view (`ferry shot`) and Apps (`ferry install`, `ferry apps`). Screenshots taken while the switch is off are never sent.
+- **App updates on the home page.** Below the switches, each app from `ferry apps` with its version,
+  an Update button when a newer one is waiting, and Check now. Hidden while Apps is off.
 - **Apps.** The phone looks at the GitHub releases itself about every 15 minutes (`Updates.java`),
   so whatever publishes a release (CircleCI, GitHub Actions, Claude in the cloud) reaches it
   without the Mac. The Mac only keeps the list (`~/.config/ferry/apps/apps.json`) and the GitHub token

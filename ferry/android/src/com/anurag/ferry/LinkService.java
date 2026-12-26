@@ -47,7 +47,7 @@ public class LinkService extends Service implements RelayLink.Events {
     private ClipboardManager clipboard;
     private ClipWatcher watcher;
     RelayLink relay;
-    private Updates updates;
+    Updates updates;
     private Frame waitingClip;       // latest copy the Mac has not received yet (sendQueue only)
     private volatile long lastCopyAt;
     private final BroadcastReceiver screenOn = new BroadcastReceiver() {

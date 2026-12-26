@@ -17,6 +17,9 @@ import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Iterator;
 import java.util.List;
+import java.util.Map;
+import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 import org.json.JSONArray;
 import org.json.JSONException;
 import org.json.JSONObject;
@@ -25,6 +28,10 @@ import org.json.JSONObject;
  *  The Mac sends the list and a read-only GitHub token; what was found is remembered per app. */
 final class Updates {
     private static final int FLAGS = PackageManager.GET_SIGNING_CERTIFICATES;
+    /** For the home page: apps being downloaded or installed, and why the last install failed. */
+    static final Set<String> working = ConcurrentHashMap.newKeySet();
+    static final Map<String, String> failed = new ConcurrentHashMap<>();
+    static volatile boolean checking;
     private final Context c;
     private final PowerManager.WakeLock awake;
 
@@ -41,13 +48,27 @@ final class Updates {
             String list = h.has("list") ? h.optJSONObject("list").toString() : null;
             boolean changed = list != null && !list.equals(Prefs.get(c).getString("updates", ""));
             if (changed) Prefs.get(c).edit().putString("updates", list).commit();
-            if (h.optBoolean("check")) check(true, said);
+            if (h.optBoolean("check")) check(true, said, null);
             s.send(Frame.obj("t", "updates", "id", h.optString("id"), "said", new JSONArray(said), "apps", states()), null);
-            if (changed && !h.optBoolean("check")) check(false, said);
+            if (changed && !h.optBoolean("check")) check(false, said, null);
         }, "updates").start();
     }
 
-    void checkSoon() { new Thread(() -> check(false, new ArrayList<>()), "updates").start(); }
+    void checkSoon() { new Thread(() -> check(false, new ArrayList<>(), null), "updates").start(); }
+
+    /** The button on the home page. Also installs a version that was declined before. */
+    void update(String p) {
+        working.add(p);
+        new Thread(() -> check(true, new ArrayList<>(), p), "updates").start();
+    }
+
+    /** Android is done with an install, or waits for a tap; ids of other installs don't matter here. */
+    static void finished(String id, String error) {
+        if (id == null || !id.startsWith("update-")) return;
+        String p = id.substring(7, id.lastIndexOf('-'));
+        if (error != null) failed.put(p, error);
+        working.remove(p);
+    }
 
     private JSONObject read(String key) {
         try {
@@ -57,13 +78,15 @@ final class Updates {
         }
     }
 
-    private JSONObject states() {
+    /** Every app on the list: label, installed version, newest version found, and what went wrong. */
+    JSONObject states() {
         JSONObject apps = apps(), out = new JSONObject();
         for (Iterator<String> i = apps.keys(); i.hasNext(); ) {
             String p = i.next();
             PackageInfo now = installed(p);
             JSONObject st = read("update." + p);
             try {
+                st.put("label", apps.getJSONObject(p).optString("label", p));
                 if (now != null) st.put("installed", now.getLongVersionCode()).put("installedName", now.versionName);
                 out.put(p, st);
             } catch (JSONException ignored) { }
@@ -85,31 +108,39 @@ final class Updates {
     }
 
     /** One at a time. A version that was already handed to Android (and maybe declined) is only
-     *  installed again with `force`; so is an app that is not on the phone. */
-    private synchronized void check(boolean force, List<String> said) {
+     *  installed again with `force`; so is an app that is not on the phone. `only` limits it to one app. */
+    private synchronized void check(boolean force, List<String> said, String only) {
         if (!Prefs.on(c, Prefs.APPS)) {
+            if (only != null) working.remove(only);
             said.add("Apps is switched off in the Ferry app");
             return;
         }
         String token = read("updates").optString("token");
         JSONObject apps = apps();
         awake.acquire(10 * 60000);
+        checking = only == null;
         try {
             for (Iterator<String> i = apps.keys(); i.hasNext(); ) {
                 String p = i.next();
+                if (only != null && !only.equals(p)) continue;
+                failed.remove(p);
                 JSONObject app = apps.optJSONObject(p), st = read("update." + p);
                 String label = app.optString("label", p), note = "";
                 try {
-                    said.add(label + ": " + check(p, label, app.optString("repo"), token, st, force));
+                    String result = check(p, label, app.optString("repo"), token, st, force);
+                    said.add(label + ": " + result);
+                    if (!result.startsWith("installing")) working.remove(p);
                 } catch (IOException | JSONException | RuntimeException e) {
                     note = e instanceof IOException && e.getMessage() != null ? e.getMessage() : e.toString();
                     said.add(label + ": " + note);
+                    working.remove(p);
                     Log.w(LinkService.TAG, "update " + label + ": " + e);
                 }
                 try { st.put("note", note); } catch (JSONException ignored) { }
                 Prefs.get(c).edit().putString("update." + p, st.toString()).commit();
             }
         } finally {
+            checking = false;
             awake.release();
         }
     }
@@ -124,6 +155,7 @@ final class Updates {
         if (known && now != null && now.getLongVersionCode() >= st.optLong("version")) return "up to date (" + now.versionName + ")";
         if (known && st.optLong("sent") == id && !force) return "offered before";
 
+        working.add(p);
         File apk = new File(c.getCacheDir(), "update.apk");
         try {
             download("https://api.github.com/repos/" + repo + "/releases/assets/" + id, token, apk);

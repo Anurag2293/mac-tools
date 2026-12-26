@@ -144,6 +144,7 @@ final class Installer {
                         PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_MUTABLE).getIntentSender());
             }
         } catch (IOException | RuntimeException e) {
+            Updates.finished(id, String.valueOf(e.getMessage()));
             report(id, label, "failed", String.valueOf(e.getMessage()));
         } finally {
             apk.delete();
@@ -163,11 +164,21 @@ final class Installer {
                         .setContentTitle("Install " + label).setAutoCancel(true)
                         .setContentIntent(PendingIntent.getActivity(c, i.getIntExtra(PackageInstaller.EXTRA_SESSION_ID, 0), confirm,
                                 PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE)).build());
+                Updates.finished(id, null);
+                if (MainActivity.inFront) {
+                    try {
+                        c.startActivity(confirm.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
+                    } catch (RuntimeException e) {      // the notification is still there
+                        Log.w(LinkService.TAG, "install prompt: " + e);
+                    }
+                }
                 report(id, label, "tap", "");
                 return;
             }
             nm.cancel(label, 2);
             String msg = i.getStringExtra(PackageInstaller.EXTRA_STATUS_MESSAGE);
+            Updates.finished(id, status == PackageInstaller.STATUS_SUCCESS || status == PackageInstaller.STATUS_FAILURE_ABORTED
+                    ? null : String.valueOf(msg));
             report(id, label, status == PackageInstaller.STATUS_SUCCESS ? "ok" : "failed",
                     status == PackageInstaller.STATUS_SUCCESS ? ""
                     : status == PackageInstaller.STATUS_FAILURE_ABORTED ? "cancelled on the phone" : String.valueOf(msg));

@@ -15,6 +15,7 @@ import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
 import android.provider.Settings;
+import android.text.TextUtils;
 import android.view.Gravity;
 import android.view.View;
 import android.view.ViewGroup;
@@ -25,9 +26,11 @@ import android.widget.LinearLayout;
 import android.widget.ScrollView;
 import android.widget.Switch;
 import android.widget.TextView;
+import java.util.Iterator;
 import java.util.function.BooleanSupplier;
+import org.json.JSONObject;
 
-/** The features and whether each is on. Text appears only when something needs a tap.
+/** The features and whether each is on, and the apps Ferry keeps up to date.
  *  Built in code so the build needs no AndroidX or layout XML. */
 public class MainActivity extends Activity {
     static final int BG = 0xFF0E1113;
@@ -40,10 +43,14 @@ public class MainActivity extends Activity {
     static final int WARN = 0xFFF2A93B;
 
     private final Handler h = new Handler(Looper.getMainLooper());
+    static volatile boolean inFront;
     private float dp;
     private View dot;
     private TextView state;
-    private LinearLayout list;
+    private LinearLayout list, apps;
+    private View appsSection;
+    private TextView checkNow;
+    private String shown = "";
     private Runnable refreshRows = () -> { };
 
     private final Runnable tick = new Runnable() {
@@ -76,6 +83,7 @@ public class MainActivity extends Activity {
         feature("Apps", Prefs.APPS, () -> getPackageManager().canRequestPackageInstalls(),
                 () -> startActivity(new Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES, Uri.parse("package:" + getPackageName()))));
         col.addView(list);
+        col.addView(appsSection = appsSection());
 
         ScrollView sv = new ScrollView(this);
         sv.setFillViewport(true);
@@ -119,11 +127,7 @@ public class MainActivity extends Activity {
 
     /** One row: name and switch, plus "Tap to allow" while it is on but Android blocks it. */
     private void feature(String label, String key, BooleanSupplier allowed, Runnable allow) {
-        if (list.getChildCount() > 0) {
-            View line = new View(this);
-            line.setBackgroundColor(STROKE);
-            list.addView(line, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, px(1)));
-        }
+        divider(list);
         LinearLayout row = new LinearLayout(this);
         row.setGravity(Gravity.CENTER_VERTICAL);
         row.setMinimumHeight(px(64));
@@ -157,6 +161,104 @@ public class MainActivity extends Activity {
         };
     }
 
+    private void divider(LinearLayout card) {
+        if (card.getChildCount() == 0) return;
+        View line = new View(this);
+        line.setBackgroundColor(STROKE);
+        card.addView(line, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, px(1)));
+    }
+
+    private View appsSection() {
+        LinearLayout col = new LinearLayout(this);
+        col.setOrientation(LinearLayout.VERTICAL);
+        LinearLayout head = new LinearLayout(this);
+        head.setGravity(Gravity.CENTER_VERTICAL);
+        head.setPadding(px(4), px(20), px(4), 0);
+        TextView title = text("App updates", 15, MUTED);
+        title.setTypeface(Typeface.DEFAULT_BOLD);
+        head.addView(title, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
+        checkNow = text("Check now", 14, ACCENT);
+        checkNow.setPadding(px(12), px(14), px(12), px(14));
+        checkNow.setOnClickListener(v -> {
+            LinkService s = LinkService.instance;
+            if (s != null && !Updates.checking) s.updates.checkSoon();
+        });
+        head.addView(checkNow);
+        col.addView(head);
+        apps = new LinearLayout(this);
+        apps.setOrientation(LinearLayout.VERTICAL);
+        apps.setBackground(box(CARD, 20, STROKE));
+        apps.setPadding(px(20), px(6), px(16), px(6));
+        col.addView(apps);
+        return col;
+    }
+
+    /** Rebuilds the rows only when something changed; runs every second. */
+    private void refreshApps() {
+        LinkService s = LinkService.instance;
+        JSONObject states = s == null || !Prefs.on(this, Prefs.APPS) ? new JSONObject() : s.updates.states();
+        appsSection.setVisibility(states.length() > 0 ? View.VISIBLE : View.GONE);
+        checkNow.setText(Updates.checking ? "Checking…" : "Check now");
+        checkNow.setTextColor(Updates.checking ? MUTED : ACCENT);
+        String now = states + "|" + Updates.working + "|" + Updates.failed;
+        if (now.equals(shown)) return;
+        shown = now;
+        apps.removeAllViews();
+        for (Iterator<String> i = states.keys(); i.hasNext(); ) {
+            String p = i.next();
+            appRow(p, states.optJSONObject(p));
+        }
+    }
+
+    /** One app: icon, name and version; a button when there is something to install. */
+    private void appRow(String p, JSONObject st) {
+        divider(apps);
+        boolean installed = st.has("installed");
+        boolean newer = installed && st.optLong("version") > st.optLong("installed");
+        boolean working = Updates.working.contains(p);
+        String version = st.optString("installedName");
+        String problem = Updates.failed.getOrDefault(p, st.optString("note"));
+
+        LinearLayout row = new LinearLayout(this);
+        row.setGravity(Gravity.CENTER_VERTICAL);
+        row.setMinimumHeight(px(64));
+        ImageView icon = new ImageView(this);
+        try {
+            icon.setImageDrawable(getPackageManager().getApplicationIcon(p));
+        } catch (PackageManager.NameNotFoundException e) {
+            icon.setImageDrawable(getPackageManager().getDefaultActivityIcon());
+        }
+        row.addView(icon, new LinearLayout.LayoutParams(px(36), px(36)));
+
+        LinearLayout names = new LinearLayout(this);
+        names.setOrientation(LinearLayout.VERTICAL);
+        names.setPadding(px(14), px(8), px(8), px(8));
+        names.addView(text(st.optString("label"), 18, TEXT));
+        String detail = !problem.isEmpty() ? problem : newer ? version + " → " + st.optString("name") : installed ? "" : "Not installed";
+        if (!detail.isEmpty()) {
+            TextView d = text(detail, 13, problem.isEmpty() ? MUTED : WARN);
+            d.setMaxLines(2);
+            d.setEllipsize(TextUtils.TruncateAt.END);
+            names.addView(d);
+        }
+        row.addView(names, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
+
+        boolean button = !working && (newer || !installed);
+        TextView right = text(working ? "Installing…" : newer ? "Update" : installed ? version : "Install", 14, button ? ACCENT : MUTED);
+        right.setPadding(px(12), px(12), px(4), px(12));
+        if (button) {
+            right.setTypeface(Typeface.DEFAULT_BOLD);
+            right.setContentDescription(right.getText() + " " + st.optString("label"));
+            right.setOnClickListener(v -> {
+                LinkService s = LinkService.instance;
+                if (s != null) s.updates.update(p);
+                refreshApps();
+            });
+        }
+        row.addView(right);
+        apps.addView(row);
+    }
+
     private void showInShareSheet(boolean on) {
         getPackageManager().setComponentEnabledSetting(new ComponentName(this, ShareActivity.class),
                 on ? PackageManager.COMPONENT_ENABLED_STATE_DEFAULT : PackageManager.COMPONENT_ENABLED_STATE_DISABLED,
@@ -168,6 +270,7 @@ public class MainActivity extends Activity {
         dot.setBackground(box(connected ? GOOD : MUTED, 5, 0));
         state.setText(connected ? "Connected" : "Mac offline");
         refreshRows.run();
+        refreshApps();
     }
 
     private GradientDrawable box(int color, int radius, int stroke) {
@@ -194,12 +297,14 @@ public class MainActivity extends Activity {
 
     @Override protected void onResume() {
         super.onResume();
+        inFront = true;
         LinkService.onUiVisible();
         h.post(tick);
     }
 
     @Override protected void onPause() {
         super.onPause();
+        inFront = false;
         h.removeCallbacks(tick);
     }
 }
