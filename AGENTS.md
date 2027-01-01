@@ -1,8 +1,9 @@
 # mac-tools
 
 Small macOS tools I use every day: `ferry` (phone clipboard, files and screenshots), `lens`
-(on-screen translation), `mac-use` (computer use for agents), `t3code-fork` (T3 Code UI patches).
-Each folder has its own `README.md`; read it before changing a tool.
+(on-screen translation), `mac-use` (computer use for agents). Each folder has its own `README.md`;
+read it before changing a tool. The T3 Code UI patches are in a repo of their own,
+`~/Code/t3code-fork`.
 
 ## Conventions
 
@@ -33,5 +34,3 @@ Each folder has its own `README.md`; read it before changing a tool.
   `ferry/README.md`.
 - mac-use: `Sources/mac-use/Standard.swift` is the MCP server's instructions and must say the same
   as `STANDARD.md`. Change both, then run `mac-use/build.sh`.
-- t3code-fork: the UI patches are edited on RRJP104 (`fork/desktop`), never here. After editing
-  `t3-fork`, run `t3-fork setup`; `t3-fork status` checks everything.
